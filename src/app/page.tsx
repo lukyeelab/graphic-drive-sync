@@ -155,6 +155,58 @@ const THAI_MONTH_TO_NUM: Record<string, string> = {
   ธค: "12", "ธ.ค.": "12", ธันวา: "12", ธันวาคม: "12",
 };
 
+const MONTH_NUM_TO_SHORT_THAI: Record<string, string> = {
+  "01": "ม.ค.",
+  "02": "ก.พ.",
+  "03": "มี.ค.",
+  "04": "เม.ย.",
+  "05": "พ.ค.",
+  "06": "มิ.ย.",
+  "07": "ก.ค.",
+  "08": "ส.ค.",
+  "09": "ก.ย.",
+  "10": "ต.ค.",
+  "11": "พ.ย.",
+  "12": "ธ.ค.",
+};
+
+function getSheetMonthInfo(sheetName: string): { key: string; shortLabel: string } | null {
+  const clean = (sheetName || "").trim();
+  if (!clean) return null;
+
+  // 1. รูปแบบตัวเลข เช่น 1/12, 01/12/69, 1-12-2569
+  const slashMatch = clean.match(/^(\d{1,2})[\/\-\.](\d{1,2})(?:[\/\-\.](\d{2,4}))?/);
+  if (slashMatch) {
+    const moNum = parseInt(slashMatch[2], 10);
+    if (moNum >= 1 && moNum <= 12) {
+      const moKey = String(moNum).padStart(2, "0");
+      return { key: moKey, shortLabel: MONTH_NUM_TO_SHORT_THAI[moKey] };
+    }
+  }
+
+  // 2. รูปแบบชื่อแท็บภาษาไทย เช่น "1 ธค", "15 ธ.ค.", "1 ธ.ค. 69", "1 ธันวาคม"
+  const thaiDateMatch = clean.match(/^(\d{1,2})\s*([^\d\s]+)(?:\s*(\d{2,4}))?/);
+  if (thaiDateMatch) {
+    const token = (thaiDateMatch[2] || "").replace(/\./g, "").trim();
+    const moKey = THAI_MONTH_TO_NUM[token];
+    if (moKey) {
+      return { key: moKey, shortLabel: MONTH_NUM_TO_SHORT_THAI[moKey] };
+    }
+  }
+
+  // 3. กรณีชื่อแท็บเป็นชื่อเดือนโดยตรง เช่น "ธ.ค. 69", "ธันวาคม"
+  const thaiMonthOnlyMatch = clean.match(/^([^\d\s]+)(?:\s*(\d{2,4}))?$/);
+  if (thaiMonthOnlyMatch) {
+    const token = (thaiMonthOnlyMatch[1] || "").replace(/\./g, "").trim();
+    const moKey = THAI_MONTH_TO_NUM[token];
+    if (moKey) {
+      return { key: moKey, shortLabel: MONTH_NUM_TO_SHORT_THAI[moKey] };
+    }
+  }
+
+  return null;
+}
+
 function getCategoryEmoji(category: string): string {
   const cat = (category || "").trim().toLowerCase();
   if (cat.includes("บอล") || cat.includes("football")) return "⚽️";
@@ -386,21 +438,28 @@ export default function HomePage() {
     ? selectedSheets.join(", ")
     : "";
   const monthGroups = useMemo(() => {
-    const nov: string[] = [];
-    const oct: string[] = [];
+    const groupMap = new Map<string, { key: string; shortLabel: string; sheets: string[] }>();
     const other: string[] = [];
 
     availableSheets.forEach((s) => {
-      if (s.includes("พย") || s.includes("พ.ย.")) {
-        nov.push(s);
-      } else if (s.includes("ตค") || s.includes("ต.ค.")) {
-        oct.push(s);
+      const info = getSheetMonthInfo(s);
+      if (info) {
+        const existing = groupMap.get(info.key);
+        if (existing) {
+          existing.sheets.push(s);
+        } else {
+          groupMap.set(info.key, {
+            key: info.key,
+            shortLabel: info.shortLabel,
+            sheets: [s],
+          });
+        }
       } else {
         other.push(s);
       }
     });
 
-    return { nov, oct, other };
+    return { months: Array.from(groupMap.values()), other };
   }, [availableSheets]);
   const [isMetadataLoading, setIsMetadataLoading] = useState<boolean>(true);
 
@@ -1084,8 +1143,22 @@ export default function HomePage() {
     fetchTasks(assignee, updated, false);
   };
 
-  // Quick Presets: วันนี้, 3 วันล่าสุด, 7 วันล่าสุด, เดือน พ.ย., เดือน ต.ค., ทุกวัน (All)
-  const handleSelectPreset = (preset: "today" | "last3" | "last7" | "nov" | "oct" | "all") => {
+  // Quick Presets: วันนี้, 3 วันล่าสุด, 7 วันล่าสุด, ทั้งเดือน (ตามเดือนที่มีจริง), ทุกวัน (All)
+  const applySheetSelection = (target: string[]) => {
+    if (target.length === 0) return;
+    setSelectedSheets(target);
+    localStorage.setItem("gds_selectedSheets", JSON.stringify(target));
+    const targetSheetsList = target.includes("ALL")
+      ? (availableSheets.length > 0 ? availableSheets : [])
+      : target;
+    const allCached = targetSheetsList.flatMap((s) => clientSheetCacheRef.current[s] || []);
+    if (allCached.length > 0) {
+      applyTasksToState(allCached, assignee);
+    }
+    fetchTasks(assignee, target, false);
+  };
+
+  const handleSelectPreset = (preset: "today" | "last3" | "last7" | "all") => {
     let target: string[] = [];
     if (preset === "today") {
       target = availableSheets.slice(0, 1);
@@ -1093,26 +1166,15 @@ export default function HomePage() {
       target = availableSheets.slice(0, 3);
     } else if (preset === "last7") {
       target = availableSheets.slice(0, 7);
-    } else if (preset === "nov") {
-      target = monthGroups.nov.length > 0 ? monthGroups.nov : availableSheets.filter((s) => s.includes("พย") || s.includes("พ.ย."));
-    } else if (preset === "oct") {
-      target = monthGroups.oct.length > 0 ? monthGroups.oct : availableSheets.filter((s) => s.includes("ตค") || s.includes("ต.ค."));
     } else if (preset === "all") {
       target = ["ALL"];
     }
 
-    if (target.length > 0) {
-      setSelectedSheets(target);
-      localStorage.setItem("gds_selectedSheets", JSON.stringify(target));
-      const targetSheetsList = target.includes("ALL")
-        ? (availableSheets.length > 0 ? availableSheets : [])
-        : target;
-      const allCached = targetSheetsList.flatMap((s) => clientSheetCacheRef.current[s] || []);
-      if (allCached.length > 0) {
-        applyTasksToState(allCached, assignee);
-      }
-      fetchTasks(assignee, target, false);
-    }
+    applySheetSelection(target);
+  };
+
+  const handleSelectMonthPreset = (sheetsInMonth: string[]) => {
+    applySheetSelection(sheetsInMonth);
   };
 
   useEffect(() => {
@@ -1688,7 +1750,7 @@ export default function HomePage() {
                   </div>
 
                   {/* Quick Preset Buttons */}
-                  <div className="grid grid-cols-2 gap-1.5 mb-1.5">
+                  <div className="grid grid-cols-3 gap-1.5 mb-1.5">
                     <button
                       type="button"
                       onClick={() => handleSelectPreset("today")}
@@ -1698,13 +1760,16 @@ export default function HomePage() {
                           : "bg-[#767680]/[0.08] text-[#1C1C1E] hover:bg-[#767680]/[0.14]"
                       }`}
                     >
-                      วันนี้
+                      ล่าสุด
                     </button>
                     <button
                       type="button"
                       onClick={() => handleSelectPreset("last3")}
                       className={`px-2 py-1.5 text-xs font-semibold rounded-xl text-center transition-all cursor-pointer ${
-                        !isAllSelected && selectedSheets.length === 3
+                        !isAllSelected &&
+                        availableSheets.length > 0 &&
+                        selectedSheets.length === Math.min(3, availableSheets.length) &&
+                        availableSheets.slice(0, 3).every((s) => selectedSheets.includes(s))
                           ? "bg-[#007AFF] text-white shadow-xs"
                           : "bg-[#767680]/[0.08] text-[#1C1C1E] hover:bg-[#767680]/[0.14]"
                       }`}
@@ -1713,33 +1778,44 @@ export default function HomePage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleSelectPreset("nov")}
+                      onClick={() => handleSelectPreset("last7")}
                       className={`px-2 py-1.5 text-xs font-semibold rounded-xl text-center transition-all cursor-pointer ${
                         !isAllSelected &&
-                        monthGroups.nov.length > 0 &&
-                        monthGroups.nov.every((s) => selectedSheets.includes(s)) &&
-                        selectedSheets.length === monthGroups.nov.length
+                        availableSheets.length > 0 &&
+                        selectedSheets.length === Math.min(7, availableSheets.length) &&
+                        availableSheets.slice(0, 7).every((s) => selectedSheets.includes(s))
                           ? "bg-[#007AFF] text-white shadow-xs"
                           : "bg-[#767680]/[0.08] text-[#1C1C1E] hover:bg-[#767680]/[0.14]"
                       }`}
                     >
-                      ทั้งเดือน พ.ย.
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSelectPreset("oct")}
-                      className={`px-2 py-1.5 text-xs font-semibold rounded-xl text-center transition-all cursor-pointer ${
-                        !isAllSelected &&
-                        monthGroups.oct.length > 0 &&
-                        monthGroups.oct.every((s) => selectedSheets.includes(s)) &&
-                        selectedSheets.length === monthGroups.oct.length
-                          ? "bg-[#007AFF] text-white shadow-xs"
-                          : "bg-[#767680]/[0.08] text-[#1C1C1E] hover:bg-[#767680]/[0.14]"
-                      }`}
-                    >
-                      ทั้งเดือน ต.ค.
+                      7 วันล่าสุด
                     </button>
                   </div>
+                  {monthGroups.months.length > 0 && (
+                    <div className="grid grid-cols-2 gap-1.5 mb-1.5">
+                      {monthGroups.months.slice(0, 4).map((group) => {
+                        const isThisMonthOnly =
+                          !isAllSelected &&
+                          group.sheets.length > 0 &&
+                          group.sheets.every((s) => selectedSheets.includes(s)) &&
+                          selectedSheets.length === group.sheets.length;
+                        return (
+                          <button
+                            key={group.key}
+                            type="button"
+                            onClick={() => handleSelectMonthPreset(group.sheets)}
+                            className={`px-2 py-1.5 text-xs font-semibold rounded-xl text-center transition-all cursor-pointer ${
+                              isThisMonthOnly
+                                ? "bg-[#007AFF] text-white shadow-xs"
+                                : "bg-[#767680]/[0.08] text-[#1C1C1E] hover:bg-[#767680]/[0.14]"
+                            }`}
+                          >
+                            ทั้งเดือน {group.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleSelectPreset("all")}
@@ -1760,51 +1836,28 @@ export default function HomePage() {
                       </div>
                     ) : (
                       <>
-                        {/* เดือน พ.ย. */}
-                        {monthGroups.nov.length > 0 && (
-                          <div>
+                        {/* แยกกลุ่มตามเดือนทั้งหมดอัตโนมัติ (ธ.ค., พ.ย., ต.ค., ...) */}
+                        {monthGroups.months.map((group) => (
+                          <div key={group.key}>
                             <div className="flex items-center justify-between px-2.5 py-1 bg-[#F2F2F7] rounded-xl mb-1 sticky top-0 z-10">
                               <span className="text-[11px] font-semibold text-[#1C1C1E]">
-                                เดือน พ.ย. ({monthGroups.nov.length} วัน)
+                                เดือน {group.shortLabel} ({group.sheets.length} วัน)
                               </span>
                               <button
                                 type="button"
-                                onClick={() => handleToggleMonthGroup(monthGroups.nov)}
+                                onClick={() => handleToggleMonthGroup(group.sheets)}
                                 className="text-[10px] font-semibold text-[#007AFF] hover:underline cursor-pointer"
                               >
-                                {monthGroups.nov.every((s) => selectedSheets.includes(s))
+                                {!isAllSelected && group.sheets.every((s) => selectedSheets.includes(s))
                                   ? "ยกเลิกทั้งเดือน"
                                   : "เลือกทั้งเดือน"}
                               </button>
                             </div>
                             <div className="space-y-0.5">
-                              {monthGroups.nov.map((s) => renderDateCheckbox(s))}
+                              {group.sheets.map((s) => renderDateCheckbox(s))}
                             </div>
                           </div>
-                        )}
-
-                        {/* เดือน ต.ค. */}
-                        {monthGroups.oct.length > 0 && (
-                          <div>
-                            <div className="flex items-center justify-between px-2.5 py-1 bg-[#F2F2F7] rounded-xl mb-1 sticky top-0 z-10">
-                              <span className="text-[11px] font-semibold text-[#1C1C1E]">
-                                เดือน ต.ค. ({monthGroups.oct.length} วัน)
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => handleToggleMonthGroup(monthGroups.oct)}
-                                className="text-[10px] font-semibold text-[#007AFF] hover:underline cursor-pointer"
-                              >
-                                {monthGroups.oct.every((s) => selectedSheets.includes(s))
-                                  ? "ยกเลิกทั้งเดือน"
-                                  : "เลือกทั้งเดือน"}
-                              </button>
-                            </div>
-                            <div className="space-y-0.5">
-                              {monthGroups.oct.map((s) => renderDateCheckbox(s))}
-                            </div>
-                          </div>
-                        )}
+                        ))}
 
                         {/* แผ่นงานอื่นๆ */}
                         {monthGroups.other.length > 0 && (

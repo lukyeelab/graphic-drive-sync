@@ -12,46 +12,55 @@ const CACHE_TTL_MS = 15000; // แคชฝั่งเซิร์ฟเวอ�
 // ฟังก์ชันจัดเรียงแท็บวันที่ (เช่น 15 พย -> 1 พย -> 31 ตค -> 1 ตค)
 function sortThaiDateSheets(sheets: string[]): string[] {
   const monthWeights: Record<string, number> = {
-    ธค: 12,
-    "ธ.ค.": 12,
-    พย: 11,
-    "พ.ย.": 11,
-    ตค: 10,
-    "ต.ค.": 10,
-    กย: 9,
-    "ก.ย.": 9,
-    สค: 8,
-    "ส.ค.": 8,
-    กค: 7,
-    "ก.ค.": 7,
-    มิย: 6,
-    "มิ.ย.": 6,
-    พค: 5,
-    "พ.ค.": 5,
-    เมย: 4,
-    "เม.ย.": 4,
-    มีค: 3,
-    "มี.ค.": 3,
-    กพ: 2,
-    "ก.พ.": 2,
-    มค: 1,
-    "ม.ค.": 1,
+    ธค: 12, ธันวา: 12, ธันวาคม: 12,
+    พย: 11, พฤศจิกา: 11, พฤศจิกายน: 11,
+    ตค: 10, ตุลา: 10, ตุลาคม: 10,
+    กย: 9, กันยา: 9, กันยายน: 9,
+    สค: 8, สิงหา: 8, สิงหาคม: 8,
+    กค: 7, กรกฎา: 7, กรกฎาคม: 7,
+    มิย: 6, มิถุนา: 6, มิถุนายน: 6,
+    พค: 5, พฤษภา: 5, พฤษภาคม: 5,
+    เมย: 4, เมษา: 4, เมษายน: 4,
+    มีค: 3, มีนา: 3, มีนาคม: 3,
+    กพ: 2, กุมภา: 2, กุมภาพันธ์: 2,
+    มค: 1, มกรา: 1, มกราคม: 1,
+  };
+
+  const now = new Date();
+  const nowYear = now.getFullYear();
+  const nowMonth = now.getMonth() + 1;
+
+  const resolveYear = (rawYrStr?: string, monthWeight?: number): number => {
+    if (rawYrStr) {
+      let yr = parseInt(rawYrStr, 10);
+      if (yr > 2500) yr -= 543;
+      else if (yr < 100) yr = yr > 50 ? 2500 + yr - 543 : 2000 + yr;
+      return yr;
+    }
+    if (!monthWeight) return 0;
+    // ตรวจจับข้ามปีอัตโนมัติกรณีไม่ได้เขียนปีในชื่อแท็บ (เช่น ปลายปีมีแท็บ ม.ค. หรือ ต้นปีมีแท็บ ธ.ค.)
+    if (nowMonth >= 10 && monthWeight <= 3) return nowYear + 1;
+    if (nowMonth <= 3 && monthWeight >= 10) return nowYear - 1;
+    return nowYear;
   };
 
   return [...sheets].sort((a, b) => {
     const parse = (str: string) => {
-      const match = str.trim().match(/^(\d+)\s*([^\d\s]+)?(?:\s*(\d{2,4}))?/);
+      const clean = str.trim();
+      const slashMatch = clean.match(/^(\d{1,2})[\/\-\.](\d{1,2})(?:[\/\-\.](\d{2,4}))?/);
+      if (slashMatch) {
+        const day = parseInt(slashMatch[1], 10);
+        const monthWeight = parseInt(slashMatch[2], 10);
+        const year = resolveYear(slashMatch[3], monthWeight);
+        return { day, monthWeight, year, raw: str };
+      }
+
+      const match = clean.match(/^(\d+)\s*([^\d\s]+)?(?:\s*(\d{2,4}))?/);
       if (!match) return { day: 0, monthWeight: 0, year: 0, raw: str };
       const day = parseInt(match[1], 10);
-      const mStr = (match[2] || "").trim();
+      const mStr = (match[2] || "").replace(/\./g, "").trim();
       const monthWeight = monthWeights[mStr] || 0;
-      let year = 0;
-      if (match[3]) {
-        let yr = parseInt(match[3], 10);
-        if (yr > 2500) yr -= 543;
-        if (yr < 100) yr += 2000;
-        year = yr;
-      }
+      const year = resolveYear(match[3], monthWeight);
       return { day, monthWeight, year, raw: str };
     };
 
