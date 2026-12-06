@@ -185,7 +185,7 @@ export async function patchCreatedFoldersInIndexedDB(
         ...task,
         taskName: match.taskName || task.taskName,
         uploadUrl: match.thFolderUrl || task.uploadUrl,
-        interFolderUrl: match.interFolderUrl || task.interFolderUrl,
+        interFolderUrl: typeof match.interFolderUrl === "string" ? match.interFolderUrl : task.interFolderUrl,
         hasUploadLink: !!(match.thFolderUrl || task.uploadUrl),
         status: match.status || "เสร็จสิ้น",
         isCompleted: true,

@@ -687,6 +687,7 @@ export default function HomePage() {
 
       return {
         ...t,
+        interFolderUrl: hasLink ? (t.interFolderUrl || "") : "",
         isCompleted: reallyCompleted,
         status: t.status || "", // ใช้สถานะตามจริงจาก Col L บนชีตเสมอ
       };
@@ -736,6 +737,7 @@ export default function HomePage() {
 
       return {
         ...t,
+        interFolderUrl: hasLink ? (t.interFolderUrl || "") : "",
         isCompleted: reallyCompleted,
         status: t.status || "", // ใช้สถานะตามจริงจาก Col L บนชีตเสมอ
       };
@@ -1426,7 +1428,7 @@ export default function HomePage() {
                       ...t,
                       taskName: u.taskName || t.taskName,
                       uploadUrl: u.thFolderUrl || t.uploadUrl,
-                      interFolderUrl: u.interFolderUrl || t.interFolderUrl,
+                      interFolderUrl: typeof u.interFolderUrl === "string" ? u.interFolderUrl : t.interFolderUrl,
                       hasUploadLink: !!(u.thFolderUrl || t.uploadUrl),
                       status: "เสร็จสิ้น",
                       isCompleted: true,
@@ -1472,7 +1474,7 @@ export default function HomePage() {
                   ...t,
                   taskName: u.taskName || t.taskName,
                   uploadUrl: u.thFolderUrl || t.uploadUrl,
-                  interFolderUrl: u.interFolderUrl || t.interFolderUrl,
+                  interFolderUrl: typeof u.interFolderUrl === "string" ? u.interFolderUrl : t.interFolderUrl,
                   hasUploadLink: !!u.thFolderUrl,
                   status: "เสร็จสิ้น",
                   isCompleted: true,
@@ -2512,8 +2514,8 @@ export default function HomePage() {
                             <td className={`py-3.5 px-3 text-center ${cellBorder} ${cornerBr}`} onClick={(e) => e.stopPropagation()}>
                               {(() => {
                                 const linkInfo = folderLinksMap[key];
-                                const thUrl = (linkInfo?.thUrl || task.uploadUrl || "").trim();
-                                const interUrl = (linkInfo?.interUrl || task.interFolderUrl || "").trim();
+                                const thUrl = (linkInfo?.thUrl !== undefined ? linkInfo.thUrl : (task.uploadUrl || "")).trim();
+                                const interUrl = (linkInfo?.interUrl !== undefined ? linkInfo.interUrl : (task.interFolderUrl || "")).trim();
 
                                 if (isSyncingThis) {
                                   return (

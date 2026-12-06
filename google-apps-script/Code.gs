@@ -109,6 +109,7 @@ function getCachedSubFoldersList(parentFolder) {
       const fName = f.getName();
       const cleanName = normalizeStringFuzzy(fName);
       folderList.push({
+        id: f.getId(),
         folder: f,
         name: fName,
         clean: cleanName,
@@ -345,6 +346,70 @@ function normalizeStringFuzzy(str) {
   return str.toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+function escapeRegExp(str) {
+  return (str || "").toString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function updateCachedFolderName(parentFolder, folderId, newName) {
+  if (!parentFolder || !folderId || !newName) return;
+  const parentId = parentFolder.getId();
+  const list = FOLDER_CHILDREN_CACHE[parentId];
+  if (!list) return;
+  const clean = normalizeStringFuzzy(newName);
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].id === folderId) {
+      list[i].name = newName;
+      list[i].clean = clean;
+      list[i].noDiacritics = stripThaiDiacritics(clean);
+      break;
+    }
+  }
+}
+
+function isFolderInsideAncestor(folder, targetParentId, maxDepth) {
+  if (!folder || !targetParentId) return false;
+  const limit = maxDepth || 1;
+  try {
+    let currentLevel = [folder];
+    for (let depth = 0; depth < limit; depth++) {
+      const nextLevel = [];
+      for (let i = 0; i < currentLevel.length; i++) {
+        const parents = currentLevel[i].getParents();
+        while (parents.hasNext()) {
+          const p = parents.next();
+          if (p.getId() === targetParentId) {
+            return true;
+          }
+          if (depth + 1 < limit) {
+            nextLevel.push(p);
+          }
+        }
+      }
+      if (nextLevel.length === 0) break;
+      currentLevel = nextLevel;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function extractInterNoteInfo(cellNote) {
+  if (!cellNote || typeof cellNote !== "string") {
+    return { interUrl: "", sheetName: "" };
+  }
+  const noteMatch = cellNote.match(/INTER:\s*(https:\/\/[^\s]+)/i);
+  const sheetMatch = cellNote.match(/SHEET:\s*([^\r\n]+)/i);
+  return {
+    interUrl: noteMatch && noteMatch[1] ? noteMatch[1].trim() : "",
+    sheetName: sheetMatch && sheetMatch[1] ? sheetMatch[1].trim() : "",
+  };
+}
+
+function buildInterCellNote(interUrl, sheetName) {
+  if (!interUrl) return "";
+  const cleanSheet = (sheetName || "").toString().trim();
+  return cleanSheet ? `INTER: ${interUrl}\nSHEET: ${cleanSheet}` : `INTER: ${interUrl}`;
+}
+
 function getCategoryInfoSmart(rawCategory) {
   const cat = (rawCategory || "").toString().trim();
   if (CATEGORY_INFO_CACHE[cat]) {
@@ -476,7 +541,7 @@ function getOrCreateFolderSmart(parentFolder, targetName, aliases, matchOptions)
   // Tier 4: ตรวจจับกรณีคนตั้งแค่เลข 1, 2, 3 ตามลำดับงาน (Task Number Match)
   if (matchOptions && matchOptions.taskNo !== undefined && matchOptions.taskNo !== null && matchOptions.taskNo !== "") {
     const noStr = matchOptions.taskNo.toString().trim();
-    const noRegex = new RegExp(`^0*${noStr}([\\s_\\(\\.\\-]|$)`, "i");
+    const noRegex = new RegExp(`^0*${escapeRegExp(noStr)}([\\s_\\(\\.\\-]|$)`, "i");
     for (let i = 0; i < folderList.length; i++) {
       const item = folderList[i];
       if (item.clean === noStr || noRegex.test(item.clean)) {
@@ -522,6 +587,7 @@ function getOrCreateFolderSmart(parentFolder, targetName, aliases, matchOptions)
   const newFolder = parentFolder.createFolder(newFolderName);
   const cleanNew = normalizeStringFuzzy(newFolderName);
   folderList.push({
+    id: newFolder.getId(),
     folder: newFolder,
     name: newFolderName,
     clean: cleanNew,
@@ -1820,17 +1886,12 @@ function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData) {
       uploadUrl = rawUploadText;
     }
 
-    const cellNote = uploadInfo.note;
-    let interFolderUrl = "";
-    if (cellNote) {
-      const noteMatch = cellNote.match(/INTER:\s*(https:\/\/[^\s]+)/i);
-      if (noteMatch && noteMatch[1]) {
-        interFolderUrl = noteMatch[1].trim();
-      }
-    }
-
     const hasName = !!(uploadCellText && uploadCellText.trim() !== "");
     const hasLink = !!(uploadUrl && uploadUrl.trim() !== "");
+    const cellNote = uploadInfo.note;
+    const interNoteInfo = extractInterNoteInfo(cellNote);
+    const isStaleSheetNote = !!(interNoteInfo.sheetName && interNoteInfo.sheetName !== sheetName.trim());
+    const interFolderUrl = (hasLink && !isStaleSheetNote) ? interNoteInfo.interUrl : "";
     const isCompleted = (hasName && hasLink) ? (status.includes("เสร็จสิ้น") || uploadUrl !== "") : false;
     const team = (vRow[CONFIG.COL_TEAM - COL_OFFSET] || "").toString().trim();
     const assignDate = vRow[CONFIG.COL_ASSIGN_DATE - COL_OFFSET] || "";
@@ -1959,7 +2020,7 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
       const lastHash = verBatch["LAST_HASH_" + b64Name];
       const ver = verBatch["SHEET_VER_" + b64Name] || "0";
       if (lastHash) {
-        const fKey = "FAST_TASKS_V8_" + b64Name + "_" + lastHash + "_" + ver;
+        const fKey = "FAST_TASKS_V9_" + b64Name + "_" + lastHash + "_" + ver;
         sheetToFastKey[sName] = fKey;
         fastCacheKeys.push(fKey);
       }
@@ -2003,7 +2064,7 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     const hashVal = (liveChecksums && liveChecksums[sName]) ? liveChecksums[sName] : "";
     const compositeHash = hashVal ? (hashVal + "_" + ver) : "";
     const hashSuffix = compositeHash ? ("_" + compositeHash) : "";
-    const key = "FAST_TASKS_V8_" + b64Name + hashSuffix;
+    const key = "FAST_TASKS_V9_" + b64Name + hashSuffix;
     cacheKeyMap[sName] = key;
     if (compositeHash) {
       sheetCompositeHashMap[sName] = compositeHash;
@@ -2221,8 +2282,12 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates) {
       ]
     };
     let fieldsStr = "userEnteredValue,chipRuns";
-    if (u.interUrl) {
-      cellValueObj.note = `INTER: ${u.interUrl}`;
+    const noteText = u.interUrl ? buildInterCellNote(u.interUrl, u.sheetName || sheet.getName()) : "";
+    if (noteText) {
+      cellValueObj.note = noteText;
+      fieldsStr += ",note";
+    } else if (u.clearNoteIfEmpty) {
+      cellValueObj.note = "";
       fieldsStr += ",note";
     }
 
@@ -2311,8 +2376,11 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates) {
         } else if (u.taskName) {
           cellF.setValue(u.taskName);
         }
-        if (u.interUrl) {
-          cellF.setNote(`INTER: ${u.interUrl}`);
+        const noteText = u.interUrl ? buildInterCellNote(u.interUrl, u.sheetName || sheet.getName()) : "";
+        if (noteText) {
+          cellF.setNote(noteText);
+        } else if (u.clearNoteIfEmpty) {
+          cellF.clearNote();
         }
         setSafeStatusCompleted(sheet, u.row);
       } catch (eRich) {}
@@ -2384,17 +2452,17 @@ function convertSheetLinksToSmartChips(sheetName, specificRows) {
     const thUrl = extracted.link;
 
     if (thUrl && thUrl.includes("drive.google.com")) {
-      let interUrl = "";
-      const noteMatch = cellNote.match(/INTER:\s*(https:\/\/[^\s]+)/i);
-      if (noteMatch && noteMatch[1]) {
-        interUrl = noteMatch[1];
-      }
+      const interNoteInfo = extractInterNoteInfo(cellNote);
+      const isStaleSheetNote = !!(interNoteInfo.sheetName && interNoteInfo.sheetName !== sheet.getName().trim());
+      const interUrl = isStaleSheetNote ? "" : interNoteInfo.interUrl;
 
       updates.push({
         row: r,
+        sheetName: sheet.getName().trim(),
         taskName: cellVal || `งานแถวที่ ${r}`,
         thUrl: thUrl,
-        interUrl: interUrl
+        interUrl: interUrl,
+        clearNoteIfEmpty: isStaleSheetNote
       });
     }
   }
@@ -2555,18 +2623,33 @@ function createFoldersAndSyncBatch(payload) {
         }
       }
 
-      if (existingThFolderId) {
-        try {
-          const existingF = DriveApp.getFolderById(existingThFolderId);
-          if (existingF && !existingF.isTrashed()) {
-            thTaskFolder = existingF;
-            currentThFolderName = thTaskFolder.getName();
-            if (isRename && requestedName && currentThFolderName !== requestedName) {
-              thTaskFolder.setName(requestedName);
-              currentThFolderName = requestedName;
+      if (existingThFolderId && thCatFolder) {
+        const thCatId = thCatFolder.getId();
+        const thChildren = getCachedSubFoldersList(thCatFolder);
+        let existingF = null;
+        const cachedMatch = thChildren.find(item => item.id === existingThFolderId);
+        if (cachedMatch) {
+          existingF = cachedMatch.folder;
+        } else {
+          try {
+            const candidateF = DriveApp.getFolderById(existingThFolderId);
+            if (candidateF && !candidateF.isTrashed() && isFolderInsideAncestor(candidateF, thCatId, 2)) {
+              existingF = candidateF;
+            } else if (candidateF) {
+              Logger.log(`[Guard-TH] ข้ามลิงก์ TH เดิม (${existingThFolderId}) ในแถว ${row} ชีต "${sName}" เพราะไม่ได้อยู่ในโฟลเดอร์หมวดหมู่ของวันนี้`);
             }
+          } catch (e) {}
+        }
+
+        if (existingF) {
+          thTaskFolder = existingF;
+          currentThFolderName = thTaskFolder.getName();
+          if (isRename && requestedName && currentThFolderName !== requestedName) {
+            thTaskFolder.setName(requestedName);
+            currentThFolderName = requestedName;
+            updateCachedFolderName(thCatFolder, thTaskFolder.getId(), requestedName);
           }
-        } catch (e) {}
+        }
       }
 
       if (!thTaskFolder) {
@@ -2584,6 +2667,7 @@ function createFoldersAndSyncBatch(payload) {
             try {
               thTaskFolder.setName(requestedName);
               currentThFolderName = requestedName;
+              updateCachedFolderName(thCatFolder, thTaskFolder.getId(), requestedName);
             } catch (e) {}
           }
         }
@@ -2605,6 +2689,7 @@ function createFoldersAndSyncBatch(payload) {
       let interUrl = "";
       if (interCatFolder) {
         const interTaskName = `${task.no || 1} (${dateInfo.interDateSuffix})`.trim();
+        const interTaskNameClean = normalizeStringFuzzy(interTaskName);
         const interAliases = [
           `${task.no || 1}`,
           `${task.no || 1} ${dateInfo.dayNumber}.${parseInt(dateInfo.padMonth, 10)}`,
@@ -2613,21 +2698,34 @@ function createFoldersAndSyncBatch(payload) {
           `${task.no || 1} (${parseInt(dateInfo.dayNumber, 10)}.${parseInt(dateInfo.padMonth, 10)})`,
         ];
 
+        const taskNoStr = (task.no !== undefined && task.no !== null && task.no !== "")
+          ? task.no.toString().trim()
+          : "1";
+        const interNoRegex = new RegExp(`^0*${escapeRegExp(taskNoStr)}([\\s_\\(\\.\\-]|$)`, "i");
+        const interChildren = getCachedSubFoldersList(interCatFolder);
+
         let interTaskFolder = null;
         const cellNote = (rowOffset >= 0 && rowOffset < colFNotes.length) ? (colFNotes[rowOffset][0] || "") : "";
-        const noteMatch = cellNote.match(/INTER:\s*(https:\/\/[^\s]+)/i);
-        if (noteMatch && noteMatch[1]) {
-          const existingInterId = extractFolderId(noteMatch[1]);
+        const interNoteInfo = extractInterNoteInfo(cellNote);
+        if (interNoteInfo.interUrl) {
+          const existingInterId = extractFolderId(interNoteInfo.interUrl);
           if (existingInterId) {
-            try {
-              const existingInterF = DriveApp.getFolderById(existingInterId);
-              if (existingInterF && !existingInterF.isTrashed()) {
-                interTaskFolder = existingInterF;
-                if (interTaskFolder.getName() !== interTaskName) {
+            // ตรวจสอบอย่างเข้มงวดว่าโฟลเดอร์ INTER เดิมต้องอยู่ในโฟลเดอร์หมวดหมู่ของวันนี้จริง และตรงกับเลขงาน (No.) นี้เท่านั้น
+            const matchedChild = interChildren.find(item => item.id === existingInterId);
+            if (
+              matchedChild &&
+              (matchedChild.clean === interTaskNameClean || interNoRegex.test(matchedChild.clean))
+            ) {
+              interTaskFolder = matchedChild.folder;
+              if (interTaskFolder.getName() !== interTaskName) {
+                try {
                   interTaskFolder.setName(interTaskName);
-                }
+                  updateCachedFolderName(interCatFolder, existingInterId, interTaskName);
+                } catch (e) {}
               }
-            } catch (e) {}
+            } else {
+              Logger.log(`[Guard-INTER] ข้ามลิงก์ INTER เดิม (${existingInterId}) ในแถว ${row} ชีต "${sName}" เพราะไม่ได้อยู่ในโฟลเดอร์ ${dateInfo.interFolderName}/${catInfo.interTarget} หรือไม่ตรงกับเลขงาน ${taskNoStr}`);
+            }
           }
         }
 
@@ -2636,7 +2734,10 @@ function createFoldersAndSyncBatch(payload) {
             taskNo: task.no
           });
           if (interTaskFolder && interTaskFolder.getName() !== interTaskName) {
-            try { interTaskFolder.setName(interTaskName); } catch (e) {}
+            try {
+              interTaskFolder.setName(interTaskName);
+              updateCachedFolderName(interCatFolder, interTaskFolder.getId(), interTaskName);
+            } catch (e) {}
           }
         }
         interUrl = interTaskFolder ? interTaskFolder.getUrl() : "";
@@ -2644,9 +2745,11 @@ function createFoldersAndSyncBatch(payload) {
 
       sheetUpdates.push({
         row: row,
+        sheetName: sName,
         taskName: finalTaskName,
         thUrl: thUrl,
-        interUrl: interUrl
+        interUrl: interUrl,
+        clearNoteIfEmpty: true
       });
 
       results.push({
@@ -2793,12 +2896,15 @@ function repairMissingThLinks(sheetName) {
       if (thCat) {
         const existingTaskF = getOrCreateFolderSmart(thCat, text, [text, `${noVal}`, `${noVal}_${catInfo.thTarget}`], { taskNo: noVal });
         if (existingTaskF) {
-          const noteMatch = note.match(/INTER:\s*(https:\/\/[^\s]+)/i);
+          const interNoteInfo = extractInterNoteInfo(note);
+          const isStaleSheetNote = !!(interNoteInfo.sheetName && interNoteInfo.sheetName !== sheet.getName().trim());
           updates.push({
             row: r,
+            sheetName: sheet.getName().trim(),
             taskName: existingTaskF.getName() || text,
             thUrl: existingTaskF.getUrl(),
-            interUrl: noteMatch ? noteMatch[1].trim() : ""
+            interUrl: isStaleSheetNote ? "" : interNoteInfo.interUrl,
+            clearNoteIfEmpty: isStaleSheetNote
           });
         }
       }
