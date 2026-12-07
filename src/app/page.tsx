@@ -564,13 +564,89 @@ export default function HomePage() {
     setTimeout(() => setCopiedLink(null), 2000);
   };
 
-  // สร้างข้อความสรุปส่งงานเข้าแชท
-  const generateWorkReportMessage = (targetDateSheet: string): string => {
+  const WORK_REPORT_HEADER = "✅อัปไฟล์ TH/INTER กรอกตารางเรียบร้อยครับ✅";
+  const WORK_REPORT_DIVIDER = "————————————————————";
+
+  const sortDateSheets = (sheets: string[]): string[] => {
+    return [...sheets].sort((a, b) => {
+      const idxA = availableSheets.indexOf(a);
+      const idxB = availableSheets.indexOf(b);
+      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+      if (idxA !== -1) return -1;
+      if (idxB !== -1) return 1;
+      return a.localeCompare(b);
+    });
+  };
+
+  const getSelectedDateSheets = (): string[] => {
+    if (selectedTaskKeys.length === 0) return [];
+    const sheetSet = new Set<string>();
+    tasks.forEach((t) => {
+      if (selectedTaskKeys.includes(getTaskKey(t.sheetName, t.row))) {
+        sheetSet.add(t.sheetName);
+      }
+    });
+    return sortDateSheets(Array.from(sheetSet));
+  };
+
+  const getJustCompletedDateSheets = (): string[] => {
+    if (justCompletedKeys.size === 0) return [];
+    const sheetSet = new Set<string>();
+    tasks.forEach((t) => {
+      if (justCompletedKeys.has(getTaskKey(t.sheetName, t.row))) {
+        sheetSet.add(t.sheetName);
+      }
+    });
+    return sortDateSheets(Array.from(sheetSet));
+  };
+
+  const getReportDateSheetsForCard = (targetDateSheet: string): string[] => {
+    const selectedDates = getSelectedDateSheets();
+    if (selectedDates.length > 1 && selectedDates.includes(targetDateSheet)) {
+      return selectedDates;
+    }
+    if (selectedDates.length === 0) {
+      const justCompletedDates = getJustCompletedDateSheets();
+      if (justCompletedDates.length > 1 && justCompletedDates.includes(targetDateSheet)) {
+        return justCompletedDates;
+      }
+    }
+    return targetDateSheet ? [targetDateSheet] : [];
+  };
+
+  const getSummaryReportDateSheets = (): string[] => {
+    const selectedDates = getSelectedDateSheets();
+    if (selectedDates.length > 0) {
+      return selectedDates;
+    }
+    const justCompletedDates = getJustCompletedDateSheets();
+    if (justCompletedDates.length > 0) {
+      return justCompletedDates;
+    }
+    if (selectedSheets.length === 1 && selectedSheets[0] !== "ALL") {
+      return [selectedSheets[0]];
+    }
+    const taskSheetSet = new Set<string>();
+    tasks.forEach((t) => {
+      if (t.sheetName) taskSheetSet.add(t.sheetName);
+    });
+    const sortedTaskSheets = sortDateSheets(Array.from(taskSheetSet));
+    if (sortedTaskSheets.length > 0) {
+      return sortedTaskSheets;
+    }
+    return availableSheets[0] ? [availableSheets[0]] : [];
+  };
+
+  const buildSingleDateReportSection = (
+    dateSheet: string,
+    sheetCache?: Record<string, Task[]>
+  ): string => {
     // ดึงงานทั้งหมดของวันที่นี้ (รวมงานที่เสร็จแล้วและยังไม่เสร็จ)
+    const cachedSheetTasks = sheetCache?.[dateSheet];
     const allSheetTasks =
-      clientSheetCacheRef.current[targetDateSheet] ||
-      tasks.filter((t) => t.sheetName === targetDateSheet) ||
-      [];
+      cachedSheetTasks && cachedSheetTasks.length > 0
+        ? cachedSheetTasks
+        : tasks.filter((t) => t.sheetName === dateSheet);
 
     const currentAssignee = (assignee || "").trim();
     const isSpecificStaff = currentAssignee && currentAssignee !== "ALL";
@@ -582,13 +658,13 @@ export default function HomePage() {
     const sampleAssignDate = sampleTaskWithDate ? sampleTaskWithDate.assignDate : undefined;
 
     // จัดรูปแบบวันที่ตามชื่อแผ่นงาน (วันที่ sort) พร้อมระบบตรวจจับข้ามปีอัจฉริยะ (เช่น 13 มค ขณะทำปลายปี 69 -> 13/01/70)
-    const formattedDate = formatWorkReportDate(targetDateSheet, sampleAssignDate);
+    const formattedDate = formatWorkReportDate(dateSheet, sampleAssignDate);
 
     const isTaskSelected = (t: Task) =>
-      selectedTaskKeys.includes(getTaskKey(t.sheetName || targetDateSheet, t.row));
+      selectedTaskKeys.includes(getTaskKey(t.sheetName || dateSheet, t.row));
 
     const isTaskJustCompleted = (t: Task) =>
-      justCompletedKeys.has(getTaskKey(t.sheetName || targetDateSheet, t.row));
+      justCompletedKeys.has(getTaskKey(t.sheetName || dateSheet, t.row));
 
     const getTasksToReport = (candidateTasks: Task[]): Task[] => {
       // 1. ถ้ามีการติ๊กเลือกงานไว้ ให้สรุปเฉพาะงานที่ถูกติ๊กเลือกเท่านั้น
@@ -628,28 +704,69 @@ export default function HomePage() {
         staffMap.get(name)!.push(t);
       });
 
+      const sheetHasSelected = allSheetTasks.some(isTaskSelected);
+      const sheetHasJustCompleted =
+        !sheetHasSelected && allSheetTasks.some(isTaskJustCompleted);
+
       if (staffMap.size === 0) {
         staffSummaryLines.push("ไม่พบงานที่มอบหมาย");
       } else {
         staffMap.forEach((sTasks, name) => {
-          const tasksToSummarize = getTasksToReport(sTasks);
-          const catSummary = buildCategoryEmojiSummary(tasksToSummarize);
-          staffSummaryLines.push(`${name} : ${catSummary || "-"}`);
+          if (sheetHasSelected) {
+            const selectedForStaff = sTasks.filter(isTaskSelected);
+            if (selectedForStaff.length === 0) return;
+            const catSummary = buildCategoryEmojiSummary(selectedForStaff);
+            staffSummaryLines.push(`${name} : ${catSummary || "-"}`);
+          } else if (sheetHasJustCompleted) {
+            const completedForStaff = sTasks.filter(isTaskJustCompleted);
+            if (completedForStaff.length === 0) return;
+            const catSummary = buildCategoryEmojiSummary(completedForStaff);
+            staffSummaryLines.push(`${name} : ${catSummary || "-"}`);
+          } else {
+            const tasksToSummarize = getTasksToReport(sTasks);
+            const catSummary = buildCategoryEmojiSummary(tasksToSummarize);
+            staffSummaryLines.push(`${name} : ${catSummary || "-"}`);
+          }
         });
       }
     }
 
-    return [
-      "✅อัปไฟล์ TH/INTER กรอกตารางเรียบร้อยครับ✅",
-      `งานใบขาย ${formattedDate}`,
-      ...staffSummaryLines,
-    ].join("\n");
+    return [`งานใบขาย ${formattedDate}`, ...staffSummaryLines].join("\n");
+  };
+
+  // สร้างข้อความสรุปส่งงานเข้าแชท (รองรับการติ๊กเลือกข้ามวันโดยใช้หัวข้อเดียวและเส้นคั่นระหว่างวัน)
+  const generateWorkReportMessage = (
+    targetDateSheet: string,
+    explicitDateSheets?: string[],
+    sheetCache?: Record<string, Task[]>
+  ): string => {
+    const targetSheets =
+      explicitDateSheets && explicitDateSheets.length > 0
+        ? sortDateSheets(explicitDateSheets)
+        : getReportDateSheetsForCard(targetDateSheet);
+
+    const sections = targetSheets.map((sheet) =>
+      buildSingleDateReportSection(sheet, sheetCache)
+    );
+
+    if (sections.length <= 1) {
+      return [WORK_REPORT_HEADER, ...sections].join("\n");
+    }
+
+    return `${WORK_REPORT_HEADER}\n\n${sections.join(`\n${WORK_REPORT_DIVIDER}\n`)}`;
   };
 
   // คัดลอกข้อความสรุปส่งงานเข้า Clipboard
-  const handleCopyReportMessage = async (targetDateSheet: string) => {
+  const handleCopyReportMessage = async (
+    targetDateSheet: string,
+    explicitDateSheets?: string[]
+  ) => {
     try {
-      const message = generateWorkReportMessage(targetDateSheet);
+      const message = generateWorkReportMessage(
+        targetDateSheet,
+        explicitDateSheets,
+        clientSheetCacheRef.current
+      );
       if (navigator?.clipboard?.writeText) {
         await navigator.clipboard.writeText(message);
       } else {
@@ -662,9 +779,10 @@ export default function HomePage() {
         document.execCommand("copy");
         document.body.removeChild(textarea);
       }
-      setCopiedDateSheet(targetDateSheet);
+      const copiedKey = targetDateSheet || "__SUMMARY__";
+      setCopiedDateSheet(copiedKey);
       setTimeout(() => {
-        setCopiedDateSheet((prev) => (prev === targetDateSheet ? null : prev));
+        setCopiedDateSheet((prev) => (prev === copiedKey ? null : prev));
       }, 2500);
     } catch (err) {
       console.error("Copy failed:", err);
@@ -2111,34 +2229,47 @@ export default function HomePage() {
                 คุณได้สร้างโฟลเดอร์และอัปงานครบแล้วทั้ง <b>{completedTasks}</b> รายการ ไม่มีงานที่ยังค้างอยู่
               </p>
               <div className="mt-4 flex items-center justify-center gap-2 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const targetDate =
-                      selectedSheets.length === 1 && selectedSheets[0] !== "ALL"
-                        ? selectedSheets[0]
-                        : tasks[0]?.sheetName || availableSheets[0] || "";
-                    handleCopyReportMessage(targetDate);
-                  }}
-                  className={`px-4 py-2 text-xs font-semibold rounded-full shadow-xs transition-all inline-flex items-center gap-1.5 cursor-pointer active:scale-95 ${
-                    copiedDateSheet
-                      ? "bg-[#248A3D] text-white shadow-sm"
-                      : "bg-[#007AFF] text-white hover:bg-[#0066D6]"
-                  }`}
-                  title="คัดลอกข้อความสรุปส่งงานเข้าแชท"
-                >
-                  {copiedDateSheet ? (
-                    <>
-                      <Check className="w-4 h-4" />
-                      <span>คัดลอกข้อความส่งงานเรียบร้อยแล้ว!</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-4 h-4" />
-                      <span>คัดลอกข้อความส่งงาน</span>
-                    </>
-                  )}
-                </button>
+                {(() => {
+                  const summaryDateSheets = getSummaryReportDateSheets();
+                  const isMultiDaySummary = summaryDateSheets.length > 1;
+                  const summaryTarget = summaryDateSheets[0] || "";
+                  const summaryPreview = generateWorkReportMessage(
+                    summaryTarget,
+                    summaryDateSheets
+                  );
+                  return (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyReportMessage(summaryTarget, summaryDateSheets)
+                      }
+                      className={`px-4 py-2 text-xs font-semibold rounded-full shadow-xs transition-all inline-flex items-center gap-1.5 cursor-pointer active:scale-95 ${
+                        copiedDateSheet
+                          ? "bg-[#248A3D] text-white shadow-sm"
+                          : "bg-[#007AFF] text-white hover:bg-[#0066D6]"
+                      }`}
+                      title={summaryPreview}
+                    >
+                      {copiedDateSheet ? (
+                        <>
+                          <Check className="w-4 h-4" />
+                          <span>
+                            คัดลอกข้อความส่งงานเรียบร้อยแล้ว
+                            {isMultiDaySummary ? ` (${summaryDateSheets.length} วัน)` : ""}!
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-4 h-4" />
+                          <span>
+                            คัดลอกข้อความส่งงาน
+                            {isMultiDaySummary ? ` (${summaryDateSheets.length} วัน)` : ""}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  );
+                })()}
                 <button
                   onClick={() => setPendingOnly(false)}
                   className="px-4 py-2 bg-white text-[#248A3D] hover:bg-[#34C759]/10 border border-[#34C759]/25 text-xs font-semibold rounded-full shadow-xs transition-all inline-flex items-center gap-1.5 cursor-pointer"
@@ -2215,6 +2346,9 @@ export default function HomePage() {
             const dateKeys = dateTasks.map((t) => getTaskKey(t.sheetName, t.row));
             const isAllDateSelected = dateKeys.length > 0 && dateKeys.every((k) => selectedTaskKeys.includes(k));
             const isSomeDateSelected = dateKeys.some((k) => selectedTaskKeys.includes(k)) && !isAllDateSelected;
+            const reportDateSheets = getReportDateSheetsForCard(dateSheet);
+            const isMultiDayReport = reportDateSheets.length > 1;
+            const reportPreviewMessage = generateWorkReportMessage(dateSheet, reportDateSheets);
 
             return (
               <section
@@ -2243,23 +2377,29 @@ export default function HomePage() {
                   <div className="flex items-center gap-2.5 flex-wrap">
                     <button
                       type="button"
-                      onClick={() => handleCopyReportMessage(dateSheet)}
+                      onClick={() => handleCopyReportMessage(dateSheet, reportDateSheets)}
                       className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer shadow-2xs active:scale-95 ${
                         copiedDateSheet === dateSheet
                           ? "bg-[#34C759] text-white border border-[#34C759] shadow-xs"
                           : "bg-white hover:bg-[#007AFF]/10 text-[#007AFF] border border-[#007AFF]/25 hover:border-[#007AFF]/40"
                       }`}
-                      title={generateWorkReportMessage(dateSheet)}
+                      title={reportPreviewMessage}
                     >
                       {copiedDateSheet === dateSheet ? (
                         <>
                           <Check className="w-3.5 h-3.5" />
-                          <span>คัดลอกข้อความส่งงานแล้ว!</span>
+                          <span>
+                            คัดลอกข้อความส่งงานแล้ว
+                            {isMultiDayReport ? ` (${reportDateSheets.length} วัน)` : ""}!
+                          </span>
                         </>
                       ) : (
                         <>
                           <Copy className="w-3.5 h-3.5" />
-                          <span>คัดลอกข้อความส่งงาน</span>
+                          <span>
+                            คัดลอกข้อความส่งงาน
+                            {isMultiDayReport ? ` (${reportDateSheets.length} วัน)` : ""}
+                          </span>
                         </>
                       )}
                     </button>
