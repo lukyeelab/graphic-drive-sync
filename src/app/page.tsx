@@ -33,8 +33,17 @@ import {
   getAllSheetsFromIndexedDB,
   saveSheetsToIndexedDB,
   patchCreatedFoldersInIndexedDB,
+  patchProductsInIndexedDB,
+  getProductCatalogFromIndexedDB,
+  syncProductCatalogInIndexedDB,
+  buildProductCatalogFromSheets,
+  areProductCatalogsEqual,
+  normalizeCategoryKey,
+  normalizeProductKey,
   SheetCacheRecord,
+  ProductCatalogRecord,
 } from "@/lib/indexedDbCache";
+import { ProductCombobox, ProductSaveStatus } from "@/components/ProductCombobox";
 
 interface Task {
   sheetName: string;
@@ -44,6 +53,8 @@ interface Task {
   briefTitle?: string;
   no: number | string;
   taskName: string;
+  product?: string;
+  hasProductsCol?: boolean;
   uploadUrl: string;
   interFolderUrl?: string;
   hasUploadLink: boolean;
@@ -468,6 +479,10 @@ export default function HomePage() {
   const [syncingTaskKeys, setSyncingTaskKeys] = useState<string[]>([]);
   const [justCompletedKeys, setJustCompletedKeys] = useState<Set<string>>(new Set());
   const [taskNamesMap, setTaskNamesMap] = useState<Record<string, string>>({});
+  const [productNamesMap, setProductNamesMap] = useState<Record<string, string>>({});
+  const [productSaveStatusMap, setProductSaveStatusMap] = useState<Record<string, ProductSaveStatus>>({});
+  const [productSaveErrorMap, setProductSaveErrorMap] = useState<Record<string, string>>({});
+  const [productCatalog, setProductCatalog] = useState<Record<string, ProductCatalogRecord>>({});
   const [folderLinksMap, setFolderLinksMap] = useState<
     Record<string, { thUrl?: string; interUrl?: string }>
   >({});
@@ -505,6 +520,16 @@ export default function HomePage() {
   // การยกเลิกสร้างโฟลเดอร์
   const syncAbortControllerRef = useRef<AbortController | null>(null);
 
+  // Refs สำหรับจัดการคลังชื่อ Products และคิว Auto-save แบบอิสระ
+  const productCatalogRef = useRef<Record<string, ProductCatalogRecord>>({});
+  const focusedProductKeyRef = useRef<string | null>(null);
+  const savingProductKeysRef = useRef<Set<string>>(new Set());
+  const pendingProductSavesRef = useRef<
+    Map<string, { sheetName: string; row: number; product: string }>
+  >(new Map());
+  const productFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedBadgeTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+
   // สร้างโฟลเดอร์ล่วงหน้า (Pre-create Date & 9 Categories)
   const [showPrecreateModal, setShowPrecreateModal] = useState<boolean>(false);
   const [precreateSheet, setPrecreateSheet] = useState<string>("");
@@ -529,10 +554,15 @@ export default function HomePage() {
   }, [isSyncing]);
 
   useEffect(() => {
+    const savedTimers = savedBadgeTimersRef.current;
     return () => {
       if (syncAbortControllerRef.current) {
         syncAbortControllerRef.current.abort();
       }
+      if (productFlushTimerRef.current) {
+        clearTimeout(productFlushTimerRef.current);
+      }
+      Object.values(savedTimers).forEach((timerId) => clearTimeout(timerId));
     };
   }, []);
 
@@ -550,6 +580,227 @@ export default function HomePage() {
   }, []);
 
   const getTaskKey = (sheet: string, row: number) => `${sheet}_${row}`;
+
+  // อัปเดตคลังชื่อ Products แยกตามหมวดหมู่จากแคชทั้งหมด (กรองซ้ำเหลือ 1 ตัว และไม่เขียนลง IndexedDB หากไม่มีข้อมูลใหม่)
+  const refreshProductCatalogFromCache = () => {
+    const wrappedSheets: Record<string, { tasks: Task[] }> = {};
+    for (const [sName, sheetTasks] of Object.entries(clientSheetCacheRef.current)) {
+      wrappedSheets[sName] = { tasks: sheetTasks };
+    }
+    const nextCatalog = buildProductCatalogFromSheets(wrappedSheets);
+    const prevCatalog = productCatalogRef.current;
+    if (!areProductCatalogsEqual(nextCatalog, prevCatalog)) {
+      productCatalogRef.current = nextCatalog;
+      setProductCatalog(nextCatalog);
+      void syncProductCatalogInIndexedDB(nextCatalog, prevCatalog);
+    }
+  };
+
+  // รายชื่อ Products รวมจากทุกหมวด (กรองซ้ำแบบ case-insensitive เหลือ 1 ตัว) สำหรับช่วยค้นหาข้ามหมวด
+  const allCatalogProducts = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    Object.values(productCatalog).forEach((rec) => {
+      rec.products.forEach((prod) => {
+        const key = normalizeProductKey(prod);
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          list.push(prod);
+        }
+      });
+    });
+    return list;
+  }, [productCatalog]);
+
+  const getProductSuggestionsForCategory = (category: string) => {
+    const catKey = normalizeCategoryKey(category);
+    const categorySuggestions = productCatalog[catKey]?.products || [];
+    const catSeen = new Set(categorySuggestions.map((p) => normalizeProductKey(p)));
+    const otherSuggestions = allCatalogProducts.filter(
+      (p) => !catSeen.has(normalizeProductKey(p))
+    );
+    return { categorySuggestions, otherSuggestions };
+  };
+
+  // ส่งคิวบันทึก Products แบบชุดเดียว (ไม่สร้างโฟลเดอร์ และไม่เปลี่ยนสถานะเสร็จสิ้น)
+  const flushProductSaves = async () => {
+    productFlushTimerRef.current = null;
+    if (pendingProductSavesRef.current.size === 0) return;
+
+    const batchEntries = Array.from(pendingProductSavesRef.current.entries());
+    pendingProductSavesRef.current.clear();
+
+    const batchKeys = batchEntries.map(([key]) => key);
+    const payloadTasks = batchEntries.map(([, item]) => item);
+
+    try {
+      const res = await fetch("/api/products", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tasks: payloadTasks }),
+      });
+
+      const result = (await res.json()) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+        updatedTasks?: Array<{ sheetName: string; row: number; product: string }>;
+      };
+
+      if (!result.success) {
+        const errMsg = result.message || result.error || "ไม่สามารถบันทึก Products ได้";
+        setProductSaveStatusMap((prev) => {
+          const next = { ...prev };
+          batchKeys.forEach((k) => {
+            next[k] = "error";
+          });
+          return next;
+        });
+        setProductSaveErrorMap((prev) => {
+          const next = { ...prev };
+          batchKeys.forEach((k) => {
+            next[k] = errMsg;
+          });
+          return next;
+        });
+        return;
+      }
+
+      const confirmedList =
+        Array.isArray(result.updatedTasks) && result.updatedTasks.length > 0
+          ? result.updatedTasks
+          : payloadTasks;
+
+      // 1. อัปเดตเฉพาะช่อง product ใน IndexedDB (ไม่แตะต้อง status / uploadUrl / isCompleted)
+      await patchProductsInIndexedDB(confirmedList);
+
+      // 2. อัปเดตใน clientSheetCacheRef.current ทันที
+      confirmedList.forEach((u) => {
+        const sName = u.sheetName.trim();
+        const cachedList = clientSheetCacheRef.current[sName] || clientSheetCacheRef.current[u.sheetName];
+        if (cachedList) {
+          const targetKey = clientSheetCacheRef.current[sName] ? sName : u.sheetName;
+          clientSheetCacheRef.current[targetKey] = cachedList.map((t) =>
+            Number(t.row) === Number(u.row) ? { ...t, product: u.product } : t
+          );
+        }
+      });
+
+      // 3. อัปเดตใน tasks state (เฉพาะ product)
+      setTasks((prevTasks) =>
+        prevTasks.map((t) => {
+          const matched = confirmedList.find(
+            (u) => u.sheetName.trim() === t.sheetName.trim() && Number(u.row) === Number(t.row)
+          );
+          return matched ? { ...t, product: matched.product } : t;
+        })
+      );
+
+      // 4. อัปเดตคลังชื่อ Products เพื่อให้แถวถัดไปเห็นตัวเลือกใหม่ทันทีใน 0ms
+      refreshProductCatalogFromCache();
+
+      setProductSaveErrorMap((prev) => {
+        const next = { ...prev };
+        batchKeys.forEach((k) => {
+          delete next[k];
+        });
+        return next;
+      });
+
+      setProductSaveStatusMap((prev) => {
+        const next = { ...prev };
+        batchKeys.forEach((k) => {
+          if (!pendingProductSavesRef.current.has(k)) {
+            next[k] = "saved";
+          }
+        });
+        return next;
+      });
+
+      batchKeys.forEach((k) => {
+        if (savedBadgeTimersRef.current[k]) {
+          clearTimeout(savedBadgeTimersRef.current[k]);
+        }
+        savedBadgeTimersRef.current[k] = setTimeout(() => {
+          setProductSaveStatusMap((prev) => {
+            if (prev[k] !== "saved") return prev;
+            const next = { ...prev };
+            delete next[k];
+            return next;
+          });
+          delete savedBadgeTimersRef.current[k];
+        }, 2200);
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "เกิดข้อผิดพลาดในการเชื่อมต่อ";
+      setProductSaveStatusMap((prev) => {
+        const next = { ...prev };
+        batchKeys.forEach((k) => {
+          next[k] = "error";
+        });
+        return next;
+      });
+      setProductSaveErrorMap((prev) => {
+        const next = { ...prev };
+        batchKeys.forEach((k) => {
+          next[k] = errMsg;
+        });
+        return next;
+      });
+    } finally {
+      batchKeys.forEach((k) => {
+        if (!pendingProductSavesRef.current.has(k)) {
+          savingProductKeysRef.current.delete(k);
+        }
+      });
+    }
+  };
+
+  const handleProductFocusChange = (key: string, focused: boolean) => {
+    if (focused) {
+      focusedProductKeyRef.current = key;
+    } else if (focusedProductKeyRef.current === key) {
+      focusedProductKeyRef.current = null;
+    }
+  };
+
+  const enqueueProductSave = (task: Task, nextProductRaw: string, forceRetry = false) => {
+    if (!task.hasProductsCol) return;
+    const key = getTaskKey(task.sheetName, task.row);
+    const cleanVal = nextProductRaw.trim();
+    const currentSaved = (task.product || "").trim();
+
+    if (!forceRetry && cleanVal === currentSaved && productSaveStatusMap[key] !== "error") {
+      return;
+    }
+
+    if (savedBadgeTimersRef.current[key]) {
+      clearTimeout(savedBadgeTimersRef.current[key]);
+      delete savedBadgeTimersRef.current[key];
+    }
+
+    savingProductKeysRef.current.add(key);
+    pendingProductSavesRef.current.set(key, {
+      sheetName: task.sheetName,
+      row: task.row,
+      product: cleanVal,
+    });
+
+    setProductSaveStatusMap((prev) => ({ ...prev, [key]: "saving" }));
+    setProductSaveErrorMap((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+    if (productFlushTimerRef.current) {
+      clearTimeout(productFlushTimerRef.current);
+    }
+    productFlushTimerRef.current = setTimeout(() => {
+      void flushProductSaves();
+    }, 250);
+  };
 
   const cleanStatus = (status?: string): string => {
     if (!status) return "";
@@ -814,6 +1065,7 @@ export default function HomePage() {
     setTasks(loadedTasks);
 
     const nameMap: Record<string, string> = {};
+    const prodMap: Record<string, string> = {};
     const pendingKeys: string[] = [];
     const incomingLinks: Record<string, { thUrl?: string; interUrl?: string }> = {};
 
@@ -822,6 +1074,7 @@ export default function HomePage() {
       const taskNameStr = (t.taskName || "").trim();
       // ดึงชื่องานจากชีตจริงเสมอ ถ้าในชีตไม่มีหรือผู้ใช้ลบออก ให้เป็นค่าว่าง ""
       nameMap[key] = taskNameStr;
+      prodMap[key] = (t.product || "").trim();
       if (!t.isCompleted) {
         pendingKeys.push(key);
       }
@@ -835,6 +1088,19 @@ export default function HomePage() {
 
     // อัปเดต State ตรงตามข้อมูลสดจริงจาก Google Sheets ทันที (ไม่เลือกงานค้างเองอัตโนมัติ ให้ผู้ใช้เป็นผู้เลือก)
     setTaskNamesMap(nameMap);
+    setProductNamesMap((prev) => {
+      const merged = { ...prodMap };
+      Object.keys(prev).forEach((k) => {
+        if (
+          focusedProductKeyRef.current === k ||
+          savingProductKeysRef.current.has(k) ||
+          pendingProductSavesRef.current.has(k)
+        ) {
+          merged[k] = prev[k];
+        }
+      });
+      return merged;
+    });
     setSelectedTaskKeys([]);
     setFolderLinksMap(incomingLinks);
   };
@@ -878,6 +1144,22 @@ export default function HomePage() {
       return updated;
     });
 
+    setProductNamesMap((prev) => {
+      const updated = { ...prev };
+      filteredNew.forEach((t) => {
+        const key = getTaskKey(t.sheetName, t.row);
+        if (
+          updated[key] === undefined &&
+          focusedProductKeyRef.current !== key &&
+          !savingProductKeysRef.current.has(key) &&
+          !pendingProductSavesRef.current.has(key)
+        ) {
+          updated[key] = (t.product || "").trim();
+        }
+      });
+      return updated;
+    });
+
     setFolderLinksMap((prev) => {
       const updated = { ...prev };
       filteredNew.forEach((t) => {
@@ -911,8 +1193,15 @@ export default function HomePage() {
   const loadMetadata = async (initialAssignee: string) => {
     setIsMetadataLoading(true);
     try {
-      // 1. ดึงข้อมูลทั้งหมดที่มีใน IndexedDB ขึ้นมาไว้ใน Memory ทันทีใน 1ms
-      const allDbRecords = await getAllSheetsFromIndexedDB();
+      // 1. ดึงข้อมูลทั้งหมดและคลังชื่อ Products จาก IndexedDB ขึ้นมาไว้ใน Memory ทันทีใน 1ms
+      const [allDbRecords, cachedCatalog] = await Promise.all([
+        getAllSheetsFromIndexedDB(),
+        getProductCatalogFromIndexedDB(),
+      ]);
+      if (Object.keys(cachedCatalog).length > 0) {
+        productCatalogRef.current = cachedCatalog;
+        setProductCatalog(cachedCatalog);
+      }
       Object.entries(allDbRecords).forEach(([sName, record]) => {
         if (record && Array.isArray(record.tasks)) {
           clientSheetCacheRef.current[sName] = record.tasks as Task[];
@@ -921,6 +1210,9 @@ export default function HomePage() {
           }
         }
       });
+      if (Object.keys(allDbRecords).length > 0) {
+        refreshProductCatalogFromCache();
+      }
 
       const res = await fetch("/api/tasks?action=getMetadata");
       const data = await res.json();
@@ -1169,6 +1461,7 @@ export default function HomePage() {
             recordsToSave.forEach((rec) => {
               clientSheetCacheRef.current[rec.sheetName] = rec.tasks as Task[];
             });
+            refreshProductCatalogFromCache();
           }
 
           // รวบรวมงานทั้งหมดของวันที่เลือกปัจจุบันมาแสดงผล
@@ -1499,6 +1792,13 @@ export default function HomePage() {
       const isRename = hasExistingLink && inputName !== "" && inputName !== originalName;
       const isCustomName = !hasExistingLink && inputName !== "";
 
+      const inputProduct = (productNamesMap[key] ?? "").trim();
+      const originalProduct = (t.product || "").trim();
+      const shouldUpdateProduct = !!t.hasProductsCol && inputProduct !== originalProduct;
+      if (shouldUpdateProduct && pendingProductSavesRef.current.has(key)) {
+        pendingProductSavesRef.current.delete(key);
+      }
+
       return {
         sheetName: t.sheetName,
         row: t.row,
@@ -1508,6 +1808,7 @@ export default function HomePage() {
         isRename: isRename,
         isCustomName: isCustomName,
         existingUrl: existingUrl,
+        ...(shouldUpdateProduct ? { product: inputProduct, updateProduct: true } : {}),
       };
     });
 
@@ -1545,6 +1846,7 @@ export default function HomePage() {
                   ? {
                       ...t,
                       taskName: u.taskName || t.taskName,
+                      product: typeof u.product === "string" ? u.product : t.product,
                       uploadUrl: u.thFolderUrl || t.uploadUrl,
                       interFolderUrl: typeof u.interFolderUrl === "string" ? u.interFolderUrl : t.interFolderUrl,
                       hasUploadLink: !!(u.thFolderUrl || t.uploadUrl),
@@ -1555,6 +1857,7 @@ export default function HomePage() {
               );
             }
           });
+          refreshProductCatalogFromCache();
 
           const newLinks: Record<string, { thUrl?: string; interUrl?: string }> = {};
           const updatedRealNames: Record<string, string> = {};
@@ -1591,6 +1894,7 @@ export default function HomePage() {
                 return {
                   ...t,
                   taskName: u.taskName || t.taskName,
+                  product: typeof u.product === "string" ? u.product : t.product,
                   uploadUrl: u.thFolderUrl || t.uploadUrl,
                   interFolderUrl: typeof u.interFolderUrl === "string" ? u.interFolderUrl : t.interFolderUrl,
                   hasUploadLink: !!u.thFolderUrl,
@@ -1637,6 +1941,7 @@ export default function HomePage() {
     const matchSearch =
       searchTerm === "" ||
       (t.taskName || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (t.product || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
       (t.category || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
       (t.sheetName || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
       (t.assignDate || "").toLowerCase().includes(searchTerm.toLowerCase());
@@ -1709,7 +2014,7 @@ export default function HomePage() {
     <div className="min-h-screen bg-[#F2F2F7] flex flex-col font-sans pb-32">
       {/* iOS 18 Frosted Glass Header */}
       <header className="bg-[#F2F2F7]/80 backdrop-blur-2xl border-b border-black/[0.06] sticky top-0 z-30 transition-all">
-        <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-[12px] bg-gradient-to-b from-[#1C1C1E] to-[#000000] flex items-center justify-center text-white shadow-xs ring-1 ring-black/5">
               <FolderPlus className="w-5 h-5 text-white" />
@@ -1765,7 +2070,7 @@ export default function HomePage() {
       </header>
 
       {/* Main Container */}
-      <main className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 py-6 flex-1 w-full flex flex-col gap-6">
+      <main className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6 flex-1 w-full flex flex-col gap-6">
         {/* Error Alert Box */}
         {errorMessage && (
           <div className="bg-[#FF3B30]/10 border border-[#FF3B30]/20 rounded-2xl p-4 flex items-start gap-3">
@@ -2343,6 +2648,7 @@ export default function HomePage() {
               })
               .map((dateSheet) => {
             const dateTasks = groupedTasksByDate[dateSheet];
+            const showProductsCol = dateTasks.some((t) => t.hasProductsCol);
             const dateKeys = dateTasks.map((t) => getTaskKey(t.sheetName, t.row));
             const isAllDateSelected = dateKeys.length > 0 && dateKeys.every((k) => selectedTaskKeys.includes(k));
             const isSomeDateSelected = dateKeys.some((k) => selectedTaskKeys.includes(k)) && !isAllDateSelected;
@@ -2441,7 +2747,10 @@ export default function HomePage() {
                         <th className="py-3.5 px-3 whitespace-nowrap text-center text-[#8E8E93] border-b border-[#E5E5EA]">หมวดหมู่</th>
                         <th className="py-3.5 px-2.5 w-32 max-w-[150px] whitespace-nowrap text-center text-[#8E8E93] border-b border-[#E5E5EA]">ใบบรีฟ</th>
                         <th className="py-3.5 px-2 w-12 text-center text-[#8E8E93] border-b border-[#E5E5EA]">No.</th>
-                        <th className="py-3.5 px-4 min-w-[270px] text-[#8E8E93] border-b border-[#E5E5EA]">ชื่องาน/ชื่อโฟลเดอร์ (TH)</th>
+                        <th className={`py-3.5 px-4 ${showProductsCol ? "min-w-[220px]" : "min-w-[270px]"} text-[#8E8E93] border-b border-[#E5E5EA]`}>ชื่องาน/ชื่อโฟลเดอร์ (TH)</th>
+                        {showProductsCol && (
+                          <th className="py-3.5 px-3 min-w-[180px] text-[#8E8E93] border-b border-[#E5E5EA]">Products</th>
+                        )}
                         <th className="py-3.5 px-3 whitespace-nowrap text-center text-[#8E8E93] border-b border-[#E5E5EA]">ผู้รับงาน</th>
                         <th className="py-3.5 px-3 whitespace-nowrap text-center text-[#8E8E93] border-b border-[#E5E5EA]">วันที่จ่ายงาน</th>
                         <th className="py-3.5 px-3 w-28 whitespace-nowrap text-center text-[#8E8E93] border-b border-[#E5E5EA]">สถานะ</th>
@@ -2464,6 +2773,10 @@ export default function HomePage() {
                           border: "border-[#767680]/20",
                           dot: "bg-[#8E8E93]",
                         };
+                        const productSuggestions =
+                          showProductsCol && task.hasProductsCol
+                            ? getProductSuggestionsForCategory(task.category)
+                            : null;
 
                         return (
                           <tr
@@ -2536,7 +2849,7 @@ export default function HomePage() {
                             <td className={`py-3.5 px-2 text-center font-mono font-bold text-[#1C1C1E] ${cellBorder}`}>
                               {task.no || "-"}
                             </td>
-                            <td className={`py-3.5 px-4 min-w-[270px] ${cellBorder}`} onClick={(e) => e.stopPropagation()}>
+                            <td className={`py-3.5 px-4 ${showProductsCol ? "min-w-[220px]" : "min-w-[270px]"} ${cellBorder}`} onClick={(e) => e.stopPropagation()}>
                               {(() => {
                                 const currentInput = (taskNamesMap[key] ?? "").trim();
                                 const originalName = (task.taskName || "").trim();
@@ -2570,6 +2883,36 @@ export default function HomePage() {
                                 );
                               })()}
                             </td>
+                            {showProductsCol && (
+                              <td className={`py-3.5 px-3 min-w-[180px] ${cellBorder}`} onClick={(e) => e.stopPropagation()}>
+                                {task.hasProductsCol && productSuggestions ? (
+                                  <ProductCombobox
+                                    value={productNamesMap[key] ?? (task.product || "")}
+                                    savedValue={task.product || ""}
+                                    category={task.category}
+                                    categorySuggestions={productSuggestions.categorySuggestions}
+                                    otherSuggestions={productSuggestions.otherSuggestions}
+                                    saveStatus={productSaveStatusMap[key]}
+                                    saveError={productSaveErrorMap[key]}
+                                    ariaLabel={`Products แถวที่ ${task.row} หมวด ${task.category}`}
+                                    onChange={(nextVal) => {
+                                      setProductNamesMap((prev) => ({
+                                        ...prev,
+                                        [key]: nextVal,
+                                      }));
+                                    }}
+                                    onCommit={(nextVal, forceRetry) => {
+                                      enqueueProductSave(task, nextVal, forceRetry);
+                                    }}
+                                    onFocusChange={(focused) =>
+                                      handleProductFocusChange(key, focused)
+                                    }
+                                  />
+                                ) : (
+                                  <span className="text-xs text-[#8E8E93]">-</span>
+                                )}
+                              </td>
+                            )}
                             <td className={`py-3.5 px-3 text-center whitespace-nowrap ${cellBorder}`}>
                               {task.assignee ? (
                                 <span className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold text-[#1C1C1E] bg-[#767680]/[0.08] border border-black/[0.06] shadow-2xs">

@@ -51,6 +51,7 @@ function getDefaultColumnMap() {
     brief: CONFIG.COL_BRIEF_LINK,       // 4 (D)
     no: CONFIG.COL_NO,                  // 5 (E)
     upload: CONFIG.COL_UPLOAD_LINK,     // 6 (F)
+    products: null,                     // คอลัมน์ Products (มีเฉพาะฟอร์มใหม่ตั้งแต่ 11 ธค)
     team: CONFIG.COL_TEAM,              // 9 (I)
     assignee: CONFIG.COL_ASSIGNEE,      // 10 (J)
     assignDate: CONFIG.COL_ASSIGN_DATE, // 11 (K)
@@ -103,6 +104,12 @@ function detectSheetColumnMapFromRows(headerRows, colOffset) {
       } else if (!found.upload && (norm.includes("อัปไฟล์") || norm.includes("อัพไฟล์") || norm.includes("linkอัป"))) {
         map.upload = colNum;
         found.upload = true;
+      } else if (
+        !found.products &&
+        (norm === "products" || norm === "product" || norm.startsWith("product") || norm.includes("โปรดัก"))
+      ) {
+        map.products = colNum;
+        found.products = true;
       } else if (!found.team && (norm === "ทีม" || norm === "team")) {
         map.team = colNum;
         found.team = true;
@@ -1646,6 +1653,7 @@ function trimRowsAtFirstEmptyBoundary(rawRows, colMap, colOffset) {
   const BRIEF_IDX = map.brief - COL_OFFSET;
   const NO_IDX = map.no - COL_OFFSET;
   const UPLOAD_IDX = map.upload - COL_OFFSET;
+  const PRODUCTS_IDX = map.products ? (map.products - COL_OFFSET) : -1;
   const ASSIGNEE_IDX = map.assignee - COL_OFFSET;
   const MAX_EMPTY_STREAK = CONFIG.EMPTY_ROW_STREAK_LIMIT || 25;
 
@@ -1657,6 +1665,7 @@ function trimRowsAtFirstEmptyBoundary(rawRows, colMap, colOffset) {
     const hasData = row && (
       (NO_IDX >= 0 && row[NO_IDX] !== undefined && row[NO_IDX].toString().trim() !== "") ||
       (UPLOAD_IDX >= 0 && row[UPLOAD_IDX] !== undefined && row[UPLOAD_IDX].toString().trim() !== "") ||
+      (PRODUCTS_IDX >= 0 && row[PRODUCTS_IDX] !== undefined && row[PRODUCTS_IDX].toString().trim() !== "") ||
       (ASSIGNEE_IDX >= 0 && row[ASSIGNEE_IDX] !== undefined && row[ASSIGNEE_IDX].toString().trim() !== "") ||
       (CAT_IDX >= 0 && row[CAT_IDX] !== undefined && row[CAT_IDX].toString().trim() !== "") ||
       (BRIEF_IDX >= 0 && row[BRIEF_IDX] !== undefined && row[BRIEF_IDX].toString().trim() !== "")
@@ -1759,6 +1768,7 @@ function fetchSheetsValuesAndChecksumFast(spreadsheetId, sheetNames) {
           colMap.brief,
           colMap.no,
           colMap.upload,
+          colMap.products || 0,
           colMap.team,
           colMap.assignee,
           colMap.assignDate,
@@ -1766,7 +1776,7 @@ function fetchSheetsValuesAndChecksumFast(spreadsheetId, sheetNames) {
         );
         const relWidth = Math.max(1, maxRelCol - 3 + 1);
         const relevantRows = rows.map(row => (Array.isArray(row) ? row.slice(0, relWidth) : []));
-        const rawVals = "V10|" + JSON.stringify(colMap) + "|" + JSON.stringify(relevantRows);
+        const rawVals = "V11|" + JSON.stringify(colMap) + "|" + JSON.stringify(relevantRows);
         const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, rawVals, Utilities.Charset.UTF_8);
         checksumMap[sName] = Utilities.base64EncodeWebSafe(digest).slice(0, 16);
       }
@@ -2061,6 +2071,8 @@ function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData, colMa
     const isCompleted = (hasName && hasLink) ? (status.includes("เสร็จสิ้น") || uploadUrl !== "") : false;
     const team = getVal(vRow, map.team).toString().trim();
     const assignDate = getVal(vRow, map.assignDate) || "";
+    const hasProductsCol = !!(map.products && map.products > 0);
+    const productVal = hasProductsCol ? getVal(vRow, map.products).toString().trim() : "";
 
     parsedSheetTasks.push({
       sheetName: sheetName,
@@ -2070,6 +2082,8 @@ function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData, colMa
       briefTitle: currentBriefTitle,
       no: noVal || 1,
       taskName: uploadCellText,
+      product: productVal,
+      hasProductsCol: hasProductsCol,
       uploadUrl: uploadUrl,
       interFolderUrl: interFolderUrl,
       hasUploadLink: !!uploadUrl,
@@ -2110,7 +2124,7 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     const b64 = getSafeB64Key(rawTargetList[i], 35);
     initialCacheKeys.push("SHEET_VER_" + b64);
     if (!force) {
-      initialCacheKeys.push("LAST_HASH_V10_" + b64);
+      initialCacheKeys.push("LAST_HASH_V11_" + b64);
     }
   }
   const initialBatch = scriptCache.getAll(initialCacheKeys) || {};
@@ -2167,7 +2181,7 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
       for (let i = 0; i < targetSheetNames.length; i++) {
         const b64 = getSafeB64Key(targetSheetNames[i].trim(), 35);
         extraKeys.push("SHEET_VER_" + b64);
-        if (!force) extraKeys.push("LAST_HASH_V10_" + b64);
+        if (!force) extraKeys.push("LAST_HASH_V11_" + b64);
       }
       verBatch = scriptCache.getAll(extraKeys) || {};
     }
@@ -2183,10 +2197,10 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     for (let i = 0; i < targetSheetNames.length; i++) {
       const sName = targetSheetNames[i];
       const b64Name = getSafeB64Key(sName.trim(), 35);
-      const lastHash = verBatch["LAST_HASH_V10_" + b64Name];
+      const lastHash = verBatch["LAST_HASH_V11_" + b64Name];
       const ver = verBatch["SHEET_VER_" + b64Name] || "0";
       if (lastHash) {
-        const fKey = "FAST_TASKS_V10_" + b64Name + "_" + lastHash + "_" + ver;
+        const fKey = "FAST_TASKS_V11_" + b64Name + "_" + lastHash + "_" + ver;
         sheetToFastKey[sName] = fKey;
         fastCacheKeys.push(fKey);
       }
@@ -2232,13 +2246,13 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     const hashVal = (liveChecksums && liveChecksums[sName]) ? liveChecksums[sName] : "";
     const compositeHash = hashVal ? (hashVal + "_" + ver) : "";
     const hashSuffix = compositeHash ? ("_" + compositeHash) : "";
-    const key = "FAST_TASKS_V10_" + b64Name + hashSuffix;
+    const key = "FAST_TASKS_V11_" + b64Name + hashSuffix;
     cacheKeyMap[sName] = key;
     if (compositeHash) {
       sheetCompositeHashMap[sName] = compositeHash;
       sheetCompositeHashMap[sName.trim()] = compositeHash;
       cacheKeysToRequest.push(key);
-      hashPointerToPut["LAST_HASH_V10_" + b64Name] = hashVal;
+      hashPointerToPut["LAST_HASH_V11_" + b64Name] = hashVal;
     }
   }
 
@@ -2247,7 +2261,7 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     const sName = targetSheetNames[i];
     if (!sheetCompositeHashMap[sName]) {
       const b64Name = getSafeB64Key(sName.trim(), 35);
-      const lastHash = verBatch["LAST_HASH_V10_" + b64Name];
+      const lastHash = verBatch["LAST_HASH_V11_" + b64Name];
       const ver = verBatch["SHEET_VER_" + b64Name] || "0";
       if (lastHash) {
         const compHash = lastHash + "_" + ver;
@@ -2445,6 +2459,7 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates, colMap) {
   const activeColMap = colMap || getSheetColumnMap(sheet);
   const uploadCol = activeColMap.upload;
   const statusCol = activeColMap.status;
+  const productsCol = activeColMap.products;
 
   const requests = [];
   for (let i = 0; i < updates.length; i++) {
@@ -2489,6 +2504,29 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates, colMap) {
         fields: fieldsStr
       }
     });
+
+    if (u.updateProduct === true && productsCol && productsCol > 0) {
+      const prodText = (u.product !== undefined && u.product !== null) ? u.product.toString().trim() : "";
+      requests.push({
+        updateCells: {
+          range: {
+            sheetId: sheetId,
+            startRowIndex: rowIndex,
+            endRowIndex: rowIndex + 1,
+            startColumnIndex: productsCol - 1,
+            endColumnIndex: productsCol
+          },
+          rows: [{
+            values: [
+              prodText !== ""
+                ? { userEnteredValue: { stringValue: prodText } }
+                : { userEnteredValue: {} }
+            ]
+          }],
+          fields: "userEnteredValue"
+        }
+      });
+    }
 
     requests.push({
       updateCells: {
@@ -2565,6 +2603,10 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates, colMap) {
         } else if (u.clearNoteIfEmpty) {
           cellF.clearNote();
         }
+        if (u.updateProduct === true && productsCol && productsCol > 0) {
+          const prodText = (u.product !== undefined && u.product !== null) ? u.product.toString().trim() : "";
+          sheet.getRange(u.row, productsCol).setValue(prodText);
+        }
         setSafeStatusCompleted(sheet, u.row, statusCol);
       } catch (eRich) {}
     }
@@ -2574,6 +2616,183 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates, colMap) {
     success: true,
     smartChip: apiSuccess,
     error: errorDetail
+  };
+}
+
+/**
+ * เขียนเฉพาะข้อความธรรมดาลงคอลัมน์ Products (ไม่แก้ฟอนต์/สี/กรอบ/รูปแบบเซลล์เดิม และไม่แตะต้องลิงก์หรือสถานะ)
+ */
+function writeProductsBatchToSheet(spreadsheetId, sheet, updates, colMap) {
+  if (!updates || updates.length === 0) return { success: true, count: 0 };
+  const activeColMap = colMap || getSheetColumnMap(sheet);
+  const productsCol = activeColMap.products;
+  if (!productsCol || productsCol <= 0) {
+    return {
+      success: false,
+      skipped: true,
+      error: "แผ่นงานนี้ไม่มีคอลัมน์ Products"
+    };
+  }
+
+  const sheetId = sheet.getSheetId();
+  const requests = [];
+  for (let i = 0; i < updates.length; i++) {
+    const u = updates[i];
+    const rowIndex = u.row - 1;
+    const text = (u.product !== undefined && u.product !== null) ? u.product.toString().trim() : "";
+    const cellValueObj = text !== ""
+      ? { userEnteredValue: { stringValue: text } }
+      : { userEnteredValue: {} };
+
+    requests.push({
+      updateCells: {
+        range: {
+          sheetId: sheetId,
+          startRowIndex: rowIndex,
+          endRowIndex: rowIndex + 1,
+          startColumnIndex: productsCol - 1,
+          endColumnIndex: productsCol
+        },
+        rows: [{
+          values: [cellValueObj]
+        }],
+        fields: "userEnteredValue"
+      }
+    });
+  }
+
+  let apiSuccess = false;
+  let errorDetail = "";
+
+  if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && typeof Sheets.Spreadsheets.batchUpdate === "function") {
+    try {
+      Sheets.Spreadsheets.batchUpdate({ requests: requests }, spreadsheetId);
+      apiSuccess = true;
+    } catch (eAdv) {
+      errorDetail = "Sheets Advanced Service: " + eAdv.message;
+    }
+  }
+
+  if (!apiSuccess) {
+    try {
+      const token = getFastOAuthToken();
+      const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`;
+      const res = UrlFetchApp.fetch(apiUrl, {
+        method: "post",
+        contentType: "application/json",
+        headers: { "Authorization": "Bearer " + token },
+        payload: JSON.stringify({ requests: requests }),
+        muteHttpExceptions: true
+      });
+      if (res.getResponseCode() === 200) {
+        apiSuccess = true;
+      } else {
+        errorDetail = `UrlFetchApp (${res.getResponseCode()}): ${res.getContentText()}`;
+      }
+    } catch (e) {
+      errorDetail = e.message;
+    }
+  }
+
+  if (!apiSuccess) {
+    for (let i = 0; i < updates.length; i++) {
+      const u = updates[i];
+      const text = (u.product !== undefined && u.product !== null) ? u.product.toString().trim() : "";
+      sheet.getRange(u.row, productsCol).setValue(text);
+    }
+    apiSuccess = true;
+  }
+
+  return {
+    success: apiSuccess,
+    count: updates.length,
+    error: apiSuccess ? "" : errorDetail
+  };
+}
+
+/**
+ * อัปเดตคอลัมน์ Products แบบอิสระ (ไม่ต้องสร้างโฟลเดอร์และไม่เปลี่ยนสถานะเป็นเสร็จสิ้น)
+ */
+function updateProductsBatch(payload) {
+  const ss = getFastActiveSpreadsheet();
+  const ssId = ss.getId();
+  const scriptCache = CacheService.getScriptCache();
+  const tasks = payload.tasks || [];
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    throw new Error("ไม่มีรายการที่ต้องการอัปเดต Products");
+  }
+
+  const grouped = {};
+  for (let i = 0; i < tasks.length; i++) {
+    const item = tasks[i];
+    const sName = (item.sheetName || "").toString().trim();
+    if (!sName) continue;
+    if (!grouped[sName]) grouped[sName] = [];
+    grouped[sName].push({
+      row: parseInt(item.row, 10),
+      product: (item.product !== undefined && item.product !== null) ? item.product.toString().trim() : "",
+    });
+  }
+
+  const updatedTasks = [];
+  const skippedSheets = [];
+  const verToPut = {};
+  const nowVerStr = Date.now().toString();
+  let allSheetsCache = null;
+
+  for (const sName in grouped) {
+    let sheet = ss.getSheetByName(sName);
+    if (!sheet) {
+      if (!allSheetsCache) allSheetsCache = ss.getSheets();
+      for (let k = 0; k < allSheetsCache.length; k++) {
+        if (allSheetsCache[k].getName().trim() === sName) {
+          sheet = allSheetsCache[k];
+          break;
+        }
+      }
+    }
+    if (!sheet) {
+      skippedSheets.push(sName);
+      continue;
+    }
+
+    const colMap = getSheetColumnMap(sheet);
+    if (!colMap.products || colMap.products <= 0) {
+      skippedSheets.push(sName);
+      continue;
+    }
+
+    const sheetUpdates = grouped[sName].filter(u => !isNaN(u.row) && u.row >= CONFIG.DATA_START_ROW);
+    if (sheetUpdates.length === 0) continue;
+
+    const writeRes = writeProductsBatchToSheet(ssId, sheet, sheetUpdates, colMap);
+    if (!writeRes.success) {
+      throw new Error(writeRes.error || `ไม่สามารถบันทึก Products ลงแผ่นงาน ${sName} ได้`);
+    }
+
+    for (let i = 0; i < sheetUpdates.length; i++) {
+      updatedTasks.push({
+        sheetName: sheet.getName(),
+        row: sheetUpdates[i].row,
+        product: sheetUpdates[i].product,
+      });
+    }
+
+    const b64Name = getSafeB64Key(sheet.getName().trim(), 35);
+    verToPut["SHEET_VER_" + b64Name] = nowVerStr;
+  }
+
+  try {
+    if (Object.keys(verToPut).length > 0) {
+      scriptCache.putAll(verToPut, 21600);
+    }
+  } catch (e) {}
+
+  return {
+    success: true,
+    message: `บันทึกข้อมูล Products สำเร็จ ${updatedTasks.length} รายการ`,
+    updatedTasks: updatedTasks,
+    skippedSheets: skippedSheets,
   };
 }
 
@@ -2929,23 +3148,32 @@ function createFoldersAndSyncBatch(payload) {
         interUrl = interTaskFolder ? interTaskFolder.getUrl() : "";
       }
 
+      const shouldUpdateProduct = task.updateProduct === true && !!(colMap.products && colMap.products > 0);
+      const cleanProductVal = (task.product !== undefined && task.product !== null) ? task.product.toString().trim() : "";
+
       sheetUpdates.push({
         row: row,
         sheetName: sName,
         taskName: finalTaskName,
         thUrl: thUrl,
         interUrl: interUrl,
-        clearNoteIfEmpty: true
+        clearNoteIfEmpty: true,
+        updateProduct: shouldUpdateProduct,
+        product: shouldUpdateProduct ? cleanProductVal : undefined,
       });
 
-      results.push({
+      const resultItem = {
         sheetName: sName,
         row: row,
         taskName: finalTaskName,
         thFolderUrl: thUrl,
         interFolderUrl: interUrl,
         status: "เสร็จสิ้น",
-      });
+      };
+      if (shouldUpdateProduct) {
+        resultItem.product = cleanProductVal;
+      }
+      results.push(resultItem);
     }
 
     lastBatchResult = writeSmartChipsBatchToSheet(ssId, sheet, sheetUpdates, colMap);
@@ -3240,6 +3468,8 @@ function doPost(e) {
     let data;
     if (action === "createFolders") {
       data = createFoldersAndSyncBatch(postData);
+    } else if (action === "updateProducts") {
+      data = updateProductsBatch(postData);
     } else if (action === "precreateFoldersBatch") {
       data = precreateFoldersBatch(postData);
     } else if (action === "fixSmartChips") {

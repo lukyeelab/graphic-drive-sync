@@ -18,12 +18,26 @@ export const batchTaskItemSchema = z.object({
   existingUrl: z.string().optional(),
   isRename: z.boolean().optional(),
   isCustomName: z.boolean().optional(),
+  product: z.string().optional(),
+  updateProduct: z.boolean().optional(),
 });
 
 export const syncFolderBatchRequestSchema = z.object({
   tasks: z.array(batchTaskItemSchema).min(1, "กรุณาเลือกงานอย่างน้อย 1 รายการเพื่อสร้างโฟลเดอร์"),
 });
 
+export const updateProductItemSchema = z.object({
+  sheetName: z.string().min(1, "กรุณาระบุชื่อแผ่นงาน"),
+  row: z.number().int().positive("หมายเลขแถวต้องเป็นจำนวนเต็มบวก"),
+  product: z.string().max(500, "ชื่อโปรดักส์ยาวเกินไป").default(""),
+});
+
+export const updateProductsBatchRequestSchema = z.object({
+  tasks: z.array(updateProductItemSchema).min(1, "กรุณาระบุรายการอย่างน้อย 1 แถว"),
+});
+
 export type GetTasksQuery = z.infer<typeof getTasksQuerySchema>;
 export type BatchTaskItem = z.infer<typeof batchTaskItemSchema>;
 export type SyncFolderBatchRequest = z.infer<typeof syncFolderBatchRequestSchema>;
+export type UpdateProductItem = z.infer<typeof updateProductItemSchema>;
+export type UpdateProductsBatchRequest = z.infer<typeof updateProductsBatchRequestSchema>;
