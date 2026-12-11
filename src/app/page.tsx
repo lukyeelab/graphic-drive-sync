@@ -27,6 +27,7 @@ import {
   ChevronUp,
   Loader2,
   X,
+  Save,
 } from "lucide-react";
 import {
   getSheetsFromIndexedDB,
@@ -235,38 +236,38 @@ function getCategoryEmoji(category: string): string {
   return "📁";
 }
 
+function isGenericBriefTitle(str?: string): boolean {
+  const clean = (str || "").trim().toLowerCase();
+  return !clean || clean === "-" || clean === "–" || clean === "—" || clean === "ใบบรีฟ" || clean === "บรีฟ" || clean === "brief";
+}
+
 function getPresentationSlideUrl(briefLink?: string, briefTitle?: string, category?: string): string | null {
   const link = (briefLink || "").trim();
   const title = (briefTitle || "").trim();
 
-  // 1. ตรวจจับ Google Drive / Docs File ID จาก briefLink หรือ briefTitle
-  const match =
-    link.match(/\/d\/([-\w]{25,})/i) ||
-    link.match(/[?&]id=([-\w]{25,})/i) ||
-    title.match(/\/d\/([-\w]{25,})/i) ||
-    title.match(/[?&]id=([-\w]{25,})/i);
-
-  if (match && match[1]) {
-    return `https://docs.google.com/presentation/d/${match[1]}/edit`;
-  }
-
-  // 2. ถ้าเป็นลิงก์ Google Slides อยู่แล้ว
-  if (link.startsWith("https://docs.google.com/presentation/")) {
-    return link;
-  }
-
-  // 3. ถ้าเป็นลิงก์ http/https อื่นๆ
+  // 1. คง URL จริงทุกชนิดไว้ตามต้นฉบับ (Slides พร้อม #slide=, .pptx พร้อม rtpof/resourcekey, Docs, Sheets, PDF, Drive Folder, Canva ฯลฯ)
   if (link.startsWith("http://") || link.startsWith("https://")) {
     return link;
   }
+  if (link.startsWith("docs.google.com/") || link.startsWith("drive.google.com/")) {
+    return `https://${link}`;
+  }
 
-  // 4. ถ้ามี path /api/brief อยู่แล้ว
+  // 2. ถ้ามี path /api/brief อยู่แล้ว
   if (link.startsWith("/api/brief")) {
     return link;
   }
 
-  // 5. ถ้ามีชื่อหัวข้อใบบรีฟ ให้วิ่งผ่าน /api/brief
-  if (title && title !== "-") {
+  // 3. ถ้า briefTitle เป็น URL โดยตรง
+  if (title.startsWith("http://") || title.startsWith("https://")) {
+    return title;
+  }
+  if (title.startsWith("docs.google.com/") || title.startsWith("drive.google.com/")) {
+    return `https://${title}`;
+  }
+
+  // 4. ถ้ามีชื่อหัวข้อใบบรีฟจริง (ไม่ใช่ค่าว่าง หรือคำว่า "ใบบรีฟ" / "-") ค่อยวิ่งผ่าน /api/brief
+  if (!isGenericBriefTitle(title)) {
     return `/api/brief?title=${encodeURIComponent(title)}&category=${encodeURIComponent(category || "")}`;
   }
 
@@ -424,7 +425,7 @@ function buildCategoryEmojiSummary(tasks: Task[]): string {
       if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
       return a.localeCompare(b);
     });
-    parts.push(`${emoji}${sorted.join(".")}`);
+    parts.push(`${emoji}${sorted.join(",")}`);
   });
 
   return parts.join(" ");
@@ -520,14 +521,10 @@ export default function HomePage() {
   // การยกเลิกสร้างโฟลเดอร์
   const syncAbortControllerRef = useRef<AbortController | null>(null);
 
-  // Refs สำหรับจัดการคลังชื่อ Products และคิว Auto-save แบบอิสระ
+  // Refs สำหรับจัดการคลังชื่อ Products และสถานะการบันทึกแบบกดบันทึกเอง
   const productCatalogRef = useRef<Record<string, ProductCatalogRecord>>({});
   const focusedProductKeyRef = useRef<string | null>(null);
   const savingProductKeysRef = useRef<Set<string>>(new Set());
-  const pendingProductSavesRef = useRef<
-    Map<string, { sheetName: string; row: number; product: string }>
-  >(new Map());
-  const productFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savedBadgeTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   // สร้างโฟลเดอร์ล่วงหน้า (Pre-create Date & 9 Categories)
@@ -558,9 +555,6 @@ export default function HomePage() {
     return () => {
       if (syncAbortControllerRef.current) {
         syncAbortControllerRef.current.abort();
-      }
-      if (productFlushTimerRef.current) {
-        clearTimeout(productFlushTimerRef.current);
       }
       Object.values(savedTimers).forEach((timerId) => clearTimeout(timerId));
     };
@@ -622,22 +616,49 @@ export default function HomePage() {
     return { categorySuggestions, otherSuggestions };
   };
 
-  // ส่งคิวบันทึก Products แบบชุดเดียว (ไม่สร้างโฟลเดอร์ และไม่เปลี่ยนสถานะเสร็จสิ้น)
-  const flushProductSaves = async () => {
-    productFlushTimerRef.current = null;
-    if (pendingProductSavesRef.current.size === 0) return;
+  // บันทึก Products ลง Google Sheets เมื่อผู้ใช้กดปุ่มบันทึกเอง (ไม่สร้างโฟลเดอร์ ไม่เปลี่ยนสถานะเสร็จสิ้น และมี timeout 25s กันหมุนค้าง)
+  const saveProductsBatch = async (
+    items: Array<{ sheetName: string; row: number; product: string }>
+  ) => {
+    const filteredItems = items.filter((item) => {
+      const key = getTaskKey(item.sheetName, item.row);
+      return !savingProductKeysRef.current.has(key);
+    });
+    if (filteredItems.length === 0) return;
 
-    const batchEntries = Array.from(pendingProductSavesRef.current.entries());
-    pendingProductSavesRef.current.clear();
+    const batchKeys = filteredItems.map((item) => getTaskKey(item.sheetName, item.row));
+    batchKeys.forEach((k) => {
+      if (savedBadgeTimersRef.current[k]) {
+        clearTimeout(savedBadgeTimersRef.current[k]);
+        delete savedBadgeTimersRef.current[k];
+      }
+      savingProductKeysRef.current.add(k);
+    });
 
-    const batchKeys = batchEntries.map(([key]) => key);
-    const payloadTasks = batchEntries.map(([, item]) => item);
+    setProductSaveStatusMap((prev) => {
+      const next = { ...prev };
+      batchKeys.forEach((k) => {
+        next[k] = "saving";
+      });
+      return next;
+    });
+    setProductSaveErrorMap((prev) => {
+      const next = { ...prev };
+      batchKeys.forEach((k) => {
+        delete next[k];
+      });
+      return next;
+    });
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
 
     try {
       const res = await fetch("/api/products", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tasks: payloadTasks }),
+        body: JSON.stringify({ tasks: filteredItems }),
+        signal: controller.signal,
       });
 
       const result = (await res.json()) as {
@@ -669,7 +690,7 @@ export default function HomePage() {
       const confirmedList =
         Array.isArray(result.updatedTasks) && result.updatedTasks.length > 0
           ? result.updatedTasks
-          : payloadTasks;
+          : filteredItems;
 
       // 1. อัปเดตเฉพาะช่อง product ใน IndexedDB (ไม่แตะต้อง status / uploadUrl / isCompleted)
       await patchProductsInIndexedDB(confirmedList);
@@ -710,9 +731,7 @@ export default function HomePage() {
       setProductSaveStatusMap((prev) => {
         const next = { ...prev };
         batchKeys.forEach((k) => {
-          if (!pendingProductSavesRef.current.has(k)) {
-            next[k] = "saved";
-          }
+          next[k] = "saved";
         });
         return next;
       });
@@ -732,7 +751,12 @@ export default function HomePage() {
         }, 2200);
       });
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : "เกิดข้อผิดพลาดในการเชื่อมต่อ";
+      const errMsg =
+        err instanceof Error && err.name === "AbortError"
+          ? "หมดเวลารอการตอบกลับจาก Google Sheets (25 วินาที) กรุณาลองกดบันทึกอีกครั้ง"
+          : err instanceof Error
+          ? err.message
+          : "เกิดข้อผิดพลาดในการเชื่อมต่อ";
       setProductSaveStatusMap((prev) => {
         const next = { ...prev };
         batchKeys.forEach((k) => {
@@ -748,10 +772,9 @@ export default function HomePage() {
         return next;
       });
     } finally {
+      clearTimeout(timeoutId);
       batchKeys.forEach((k) => {
-        if (!pendingProductSavesRef.current.has(k)) {
-          savingProductKeysRef.current.delete(k);
-        }
+        savingProductKeysRef.current.delete(k);
       });
     }
   };
@@ -764,7 +787,7 @@ export default function HomePage() {
     }
   };
 
-  const enqueueProductSave = (task: Task, nextProductRaw: string, forceRetry = false) => {
+  const handleSaveSingleProduct = (task: Task, nextProductRaw: string, forceRetry = false) => {
     if (!task.hasProductsCol) return;
     const key = getTaskKey(task.sheetName, task.row);
     const cleanVal = nextProductRaw.trim();
@@ -774,33 +797,39 @@ export default function HomePage() {
       return;
     }
 
-    if (savedBadgeTimersRef.current[key]) {
-      clearTimeout(savedBadgeTimersRef.current[key]);
-      delete savedBadgeTimersRef.current[key];
-    }
-
-    savingProductKeysRef.current.add(key);
-    pendingProductSavesRef.current.set(key, {
-      sheetName: task.sheetName,
-      row: task.row,
-      product: cleanVal,
-    });
-
-    setProductSaveStatusMap((prev) => ({ ...prev, [key]: "saving" }));
-    setProductSaveErrorMap((prev) => {
-      if (!prev[key]) return prev;
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-
-    if (productFlushTimerRef.current) {
-      clearTimeout(productFlushTimerRef.current);
-    }
-    productFlushTimerRef.current = setTimeout(() => {
-      void flushProductSaves();
-    }, 250);
+    void saveProductsBatch([
+      {
+        sheetName: task.sheetName,
+        row: task.row,
+        product: cleanVal,
+      },
+    ]);
   };
+
+  // รายการงานที่แก้ไขช่อง Products ค้างไว้ (ยังไม่ได้กดบันทึกลง Google Sheets)
+  const dirtyProductItems = useMemo(() => {
+    const items: Array<{ key: string; sheetName: string; row: number; product: string }> = [];
+    for (const t of tasks) {
+      if (!t.hasProductsCol) continue;
+      const key = getTaskKey(t.sheetName, t.row);
+      const currentVal = (productNamesMap[key] ?? (t.product || "")).trim();
+      const savedVal = (t.product || "").trim();
+      if (currentVal !== savedVal || productSaveStatusMap[key] === "error") {
+        items.push({
+          key,
+          sheetName: t.sheetName,
+          row: t.row,
+          product: currentVal,
+        });
+      }
+    }
+    return items;
+  }, [tasks, productNamesMap, productSaveStatusMap]);
+
+  const isSavingAnyProduct = useMemo(
+    () => Object.values(productSaveStatusMap).some((s) => s === "saving"),
+    [productSaveStatusMap]
+  );
 
   const cleanStatus = (status?: string): string => {
     if (!status) return "";
@@ -1093,8 +1122,7 @@ export default function HomePage() {
       Object.keys(prev).forEach((k) => {
         if (
           focusedProductKeyRef.current === k ||
-          savingProductKeysRef.current.has(k) ||
-          pendingProductSavesRef.current.has(k)
+          savingProductKeysRef.current.has(k)
         ) {
           merged[k] = prev[k];
         }
@@ -1151,8 +1179,7 @@ export default function HomePage() {
         if (
           updated[key] === undefined &&
           focusedProductKeyRef.current !== key &&
-          !savingProductKeysRef.current.has(key) &&
-          !pendingProductSavesRef.current.has(key)
+          !savingProductKeysRef.current.has(key)
         ) {
           updated[key] = (t.product || "").trim();
         }
@@ -1313,22 +1340,26 @@ export default function HomePage() {
       targetSheetsList = [...sheetsArray];
     }
 
-    // 1. อ่านข้อมูลจาก IndexedDB มาเติมลง clientSheetCacheRef เสมอ (ไม่ข้ามเมื่อเลือก ALL)
-    const dbCachedMap = await getSheetsFromIndexedDB(targetSheetsList);
-    Object.entries(dbCachedMap).forEach(([sName, record]) => {
-      if (record && Array.isArray(record.tasks)) {
-        if (!clientSheetCacheRef.current[sName] || clientSheetCacheRef.current[sName].length === 0) {
-          clientSheetCacheRef.current[sName] = record.tasks as Task[];
+    // 1. อ่านข้อมูลจาก IndexedDB มาเติมลง clientSheetCacheRef เฉพาะกรณีที่ไม่ใช่ forceLoading
+    // (เมื่อกดรีเฟรช forceLoading=true ต้องไม่ดึง checksum เก่ากลับมาส่ง knownHashes)
+    if (!forceLoading) {
+      const dbCachedMap = await getSheetsFromIndexedDB(targetSheetsList);
+      Object.entries(dbCachedMap).forEach(([sName, record]) => {
+        const cleanKey = sName.trim();
+        if (record && Array.isArray(record.tasks)) {
+          if (!clientSheetCacheRef.current[cleanKey] || clientSheetCacheRef.current[cleanKey].length === 0) {
+            clientSheetCacheRef.current[cleanKey] = record.tasks as Task[];
+          }
+          if (record.checksum) {
+            sheetChecksumsRef.current[cleanKey] = record.checksum;
+          }
         }
-        if (record.checksum) {
-          sheetChecksumsRef.current[sName] = record.checksum;
-        }
-      }
-    });
+      });
+    }
 
     // 2. ถ้าไม่ได้บังคับรีเฟรช (!forceLoading) และมีข้อมูลในแคชแล้ว ให้แสดงผลทันทีใน 0ms!
     const cachedSheets = targetSheetsList.filter(
-      (s) => clientSheetCacheRef.current[s] !== undefined
+      (s) => clientSheetCacheRef.current[s.trim()] !== undefined
     );
 
     const isAllCached =
@@ -1338,7 +1369,7 @@ export default function HomePage() {
 
     if (cachedSheets.length > 0) {
       const stitchedCached = targetSheetsList.flatMap(
-        (s) => clientSheetCacheRef.current[s] || []
+        (s) => clientSheetCacheRef.current[s.trim()] || []
       );
       applyTasksToState(stitchedCached, targetAssignee);
       if (isAllCached) {
@@ -1349,13 +1380,13 @@ export default function HomePage() {
     }
 
     // แผ่นงานที่ต้องเชื่อมต่อไปยังหลังบ้าน (เฉพาะวันที่ยังไม่มีในแคช หรือเมื่อกดปุ่ม ค้นหางานของฉัน forceLoading=true)
-    let sheetsToSync = forceLoading
+    const sheetsToSync = forceLoading
       ? targetSheetsList
-      : targetSheetsList.filter((s) => clientSheetCacheRef.current[s] === undefined);
+      : targetSheetsList.filter((s) => clientSheetCacheRef.current[s.trim()] === undefined);
 
     if (sheetsToSync.length === 0) {
       const allCurrentTasks = targetSheetsList.flatMap(
-        (s) => clientSheetCacheRef.current[s] || []
+        (s) => clientSheetCacheRef.current[s.trim()] || []
       );
       applyTasksToState(allCurrentTasks, targetAssignee);
       setIsLoading(false);
@@ -1378,7 +1409,7 @@ export default function HomePage() {
       batches.push(sheetsToSync.slice(i, i + chunkSize));
     }
 
-    let loadedCount = cachedSheets.length;
+    let loadedCount = forceLoading ? 0 : cachedSheets.length;
     setStreamingProgress({
       current: loadedCount,
       total: targetSheetsList.length,
@@ -1396,12 +1427,14 @@ export default function HomePage() {
           activeSheet: activeName,
         });
 
-        // ดึง Checksum เดิมที่มีใน IndexedDB / Memory สำหรับแบทช์นี้เพื่อส่งไปทำ Realtime Delta Sync
+        // ดึง Checksum เดิมสำหรับ Delta Sync เฉพาะตอนไม่ได้กด forceLoading (ถ้ากดรีเฟรชต้องดึงสดจริงทุกคอลัมน์รวมลิงก์/Smart Chip)
         const knownHashes: Record<string, string> = {};
-        for (const sName of batch) {
-          const clean = sName.trim();
-          if (sheetChecksumsRef.current[clean]) {
-            knownHashes[clean] = sheetChecksumsRef.current[clean];
+        if (!forceLoading) {
+          for (const sName of batch) {
+            const clean = sName.trim();
+            if (sheetChecksumsRef.current[clean]) {
+              knownHashes[clean] = sheetChecksumsRef.current[clean];
+            }
           }
         }
 
@@ -1412,25 +1445,32 @@ export default function HomePage() {
           pendingOnly: "false",
           force: forceLoading ? "true" : "false",
         });
-        if (Object.keys(knownHashes).length > 0) {
+        if (!forceLoading && Object.keys(knownHashes).length > 0) {
           params.set("knownHashes", JSON.stringify(knownHashes));
         }
 
-        const res = await fetch(`/api/tasks?${params.toString()}&_t=${Date.now()}`, {
+        const res: Response = await fetch(`/api/tasks?${params.toString()}&_t=${Date.now()}`, {
           signal: controller.signal,
         });
 
         if (controller.signal.aborted || abortControllerRef.current !== controller) break;
 
-        const data = await res.json();
+        const data = (await res.json()) as {
+          success?: boolean;
+          tasks?: Task[];
+          unchangedSheets?: string[];
+          checksums?: Record<string, string>;
+        };
         if (data.success) {
           const unchangedSet = new Set<string>(
-            (data.unchangedSheets || []).map((s: string) => s.trim())
+            forceLoading ? [] : (data.unchangedSheets || []).map((s: string) => s.trim())
           );
 
-          // อัปเดต Checksums
+          // อัปเดต Checksums (normalize คีย์ด้วย trim)
           if (data.checksums && typeof data.checksums === "object") {
-            Object.assign(sheetChecksumsRef.current, data.checksums);
+            Object.entries(data.checksums).forEach(([k, v]) => {
+              if (v) sheetChecksumsRef.current[k.trim()] = v;
+            });
           }
 
           // จัดกลุ่มงานที่ได้มาใหม่ตามชื่อวัน (ไม่เขียนทับวันที่ unchanged)
@@ -1442,7 +1482,8 @@ export default function HomePage() {
             }
           }
 
-          for (const task of (data.tasks || []) as Task[]) {
+          const incomingTasks: Task[] = Array.isArray(data.tasks) ? data.tasks : [];
+          for (const task of incomingTasks) {
             const sName = (task.sheetName || "").trim();
             if (!groupedNewTasks[sName]) groupedNewTasks[sName] = [];
             groupedNewTasks[sName].push(task);
@@ -1459,14 +1500,14 @@ export default function HomePage() {
           if (recordsToSave.length > 0) {
             await saveSheetsToIndexedDB(recordsToSave);
             recordsToSave.forEach((rec) => {
-              clientSheetCacheRef.current[rec.sheetName] = rec.tasks as Task[];
+              clientSheetCacheRef.current[rec.sheetName.trim()] = rec.tasks as Task[];
             });
             refreshProductCatalogFromCache();
           }
 
           // รวบรวมงานทั้งหมดของวันที่เลือกปัจจุบันมาแสดงผล
           const allCurrentTasks = targetSheetsList.flatMap(
-            (s) => clientSheetCacheRef.current[s] || []
+            (s) => clientSheetCacheRef.current[s.trim()] || []
           );
           applyTasksToState(allCurrentTasks, targetAssignee);
 
@@ -1609,14 +1650,17 @@ export default function HomePage() {
     localStorage.setItem("gds_assignee", newName);
     // Instant 0ms Filter: กรองจากข้อมูลที่มีใน Memory / IndexedDB ทันทีโดยไม่ต้องยิง API!
     if (selectedSheets.length > 0) {
-      const allCachedTasks = selectedSheets.flatMap(
-        (s) => clientSheetCacheRef.current[s] || []
+      const targetList = selectedSheets.includes("ALL")
+        ? availableSheets
+        : selectedSheets;
+      const allCachedTasks = targetList.flatMap(
+        (s) => clientSheetCacheRef.current[s.trim()] || []
       );
       if (allCachedTasks.length > 0) {
         applyTasksToState(allCachedTasks, newName);
       }
       // ถ้ามีวันไหนยังไม่เคยโหลดเก็บใน IndexedDB ค่อยดึงมาเสริม
-      const missing = selectedSheets.filter((s) => !clientSheetCacheRef.current[s]);
+      const missing = targetList.filter((s) => !clientSheetCacheRef.current[s.trim()]);
       if (missing.length > 0) {
         fetchTasks(newName, selectedSheets, false);
       }
@@ -1795,9 +1839,6 @@ export default function HomePage() {
       const inputProduct = (productNamesMap[key] ?? "").trim();
       const originalProduct = (t.product || "").trim();
       const shouldUpdateProduct = !!t.hasProductsCol && inputProduct !== originalProduct;
-      if (shouldUpdateProduct && pendingProductSavesRef.current.has(key)) {
-        pendingProductSavesRef.current.delete(key);
-      }
 
       return {
         sheetName: t.sheetName,
@@ -2360,6 +2401,7 @@ export default function HomePage() {
               <button
                 onClick={() => {
                   clientSheetCacheRef.current = {};
+                  sheetChecksumsRef.current = {};
                   fetchTasks(assignee, selectedSheets, true);
                 }}
                 disabled={isLoading || isMetadataLoading || selectedSheets.length === 0}
@@ -2649,6 +2691,27 @@ export default function HomePage() {
               .map((dateSheet) => {
             const dateTasks = groupedTasksByDate[dateSheet];
             const showProductsCol = dateTasks.some((t) => t.hasProductsCol);
+            const dirtyDateProducts = showProductsCol
+              ? dateTasks
+                  .filter((t) => {
+                    if (!t.hasProductsCol) return false;
+                    const k = getTaskKey(t.sheetName, t.row);
+                    const cur = (productNamesMap[k] ?? (t.product || "")).trim();
+                    const saved = (t.product || "").trim();
+                    return cur !== saved || productSaveStatusMap[k] === "error";
+                  })
+                  .map((t) => {
+                    const k = getTaskKey(t.sheetName, t.row);
+                    return {
+                      sheetName: t.sheetName,
+                      row: t.row,
+                      product: (productNamesMap[k] ?? (t.product || "")).trim(),
+                    };
+                  })
+              : [];
+            const isSavingDateProducts = dateTasks.some(
+              (t) => productSaveStatusMap[getTaskKey(t.sheetName, t.row)] === "saving"
+            );
             const dateKeys = dateTasks.map((t) => getTaskKey(t.sheetName, t.row));
             const isAllDateSelected = dateKeys.length > 0 && dateKeys.every((k) => selectedTaskKeys.includes(k));
             const isSomeDateSelected = dateKeys.some((k) => selectedTaskKeys.includes(k)) && !isAllDateSelected;
@@ -2681,6 +2744,28 @@ export default function HomePage() {
                   </div>
 
                   <div className="flex items-center gap-2.5 flex-wrap">
+                    {showProductsCol && (dirtyDateProducts.length > 0 || isSavingDateProducts) && (
+                      <button
+                        type="button"
+                        disabled={isSavingDateProducts || dirtyDateProducts.length === 0}
+                        onClick={() => void saveProductsBatch(dirtyDateProducts)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer shadow-2xs active:scale-95 bg-[#34C759] hover:bg-[#2DB34E] text-white border border-[#2DB34E] disabled:opacity-60"
+                        title={`บันทึกข้อมูล Products ที่แก้ไขไว้ในวันที่ ${dateSheet} ลง Google Sheets (ไม่เปลี่ยนสถานะงาน)`}
+                      >
+                        {isSavingDateProducts ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>กำลังบันทึก Products...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Save className="w-3.5 h-3.5" />
+                            <span>บันทึก Products ({dirtyDateProducts.length})</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => handleCopyReportMessage(dateSheet, reportDateSheets)}
@@ -2835,7 +2920,7 @@ export default function HomePage() {
                                       target="_blank"
                                       rel="noopener noreferrer"
                                       className="inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-[#007AFF] hover:text-[#0066D6] bg-[#007AFF]/10 hover:bg-[#007AFF]/15 border border-[#007AFF]/20 px-2.5 py-1 rounded-xl transition-all shadow-2xs max-w-[140px] mx-auto group"
-                                      title={`คลิกเปิดใบบรีฟ Google Slides: ${titleText}`}
+                                      title={`คลิกเปิดใบบรีฟ: ${titleText}`}
                                     >
                                       <ExternalLink className="w-3 h-3 text-[#007AFF] group-hover:text-[#0066D6] shrink-0" />
                                       <span className="truncate">{titleText}</span>
@@ -2902,7 +2987,7 @@ export default function HomePage() {
                                       }));
                                     }}
                                     onCommit={(nextVal, forceRetry) => {
-                                      enqueueProductSave(task, nextVal, forceRetry);
+                                      handleSaveSingleProduct(task, nextVal, forceRetry);
                                     }}
                                     onFocusChange={(focused) =>
                                       handleProductFocusChange(key, focused)
@@ -3067,12 +3152,12 @@ export default function HomePage() {
       </main>
 
       {/* iOS 18 Dynamic Island Floating Dock */}
-      <aside className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[95%] max-w-2xl bg-[#000000]/90 backdrop-blur-2xl border border-white/15 py-2.5 px-4 rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.4)] text-white transition-all ring-1 ring-white/10">
+      <aside className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[94vw] sm:w-auto max-w-[96vw] bg-[#1C1C1E]/92 backdrop-blur-2xl border border-white/12 py-2 px-3 rounded-2xl sm:rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.35)] text-white transition-all ring-1 ring-white/10">
         {isSyncing ? (
           // สถานะกำลังส่งคำขอสร้างโฟลเดอร์ (มีปุ่มยกเลิกการส่งคำขอ)
-          <div className="flex items-center justify-between flex-wrap gap-2 w-full">
+          <div className="flex items-center justify-between gap-3 sm:gap-5 whitespace-nowrap">
             <div className="flex items-center gap-2.5">
-              <Loader2 className="w-4 h-4 animate-spin text-[#007AFF]" />
+              <Loader2 className="w-4 h-4 animate-spin text-[#007AFF] shrink-0" />
               <span className="text-xs sm:text-sm font-semibold text-white">
                 กำลังสร้างโฟลเดอร์และอัปเดตชีต... ({selectedTaskKeys.length} งาน)
               </span>
@@ -3080,37 +3165,71 @@ export default function HomePage() {
 
             <button
               onClick={handleCancelSync}
-              className="px-4 py-1.5 text-xs sm:text-sm font-semibold text-[#FF3B30] bg-[#FF3B30]/20 hover:bg-[#FF3B30]/30 active:scale-95 border border-[#FF3B30]/30 rounded-full transition-all cursor-pointer inline-flex items-center gap-1.5"
+              className="px-3.5 py-1.5 text-xs font-semibold text-[#FF3B30] bg-[#FF3B30]/20 hover:bg-[#FF3B30]/30 active:scale-95 border border-[#FF3B30]/30 rounded-full transition-all cursor-pointer inline-flex items-center gap-1.5 shrink-0"
               title="ยกเลิกการสร้างโฟลเดอร์ หรือกดปุ่ม Esc"
             >
-              <X className="w-4 h-4 text-[#FF3B30]" />
+              <X className="w-3.5 h-3.5 text-[#FF3B30]" />
               <span>ยกเลิก (Esc)</span>
             </button>
           </div>
         ) : (
-          // สถานะปกติพร้อมกดสร้างโฟลเดอร์
-          <div className="flex items-center justify-between flex-wrap gap-2 w-full">
-            <div className="flex items-center gap-2.5">
+          // สถานะปกติพร้อมกดสร้างโฟลเดอร์ (แถวเดียวกระชับบนจอปกติ / เรียงเป็นระเบียบบนจอมือถือ)
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
+            <div className="flex items-center justify-between sm:justify-start gap-2.5 shrink-0">
               <button
                 onClick={handleSelectAllPending}
-                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-white/15 hover:bg-white/25 active:scale-95 rounded-full border border-white/10 transition-all inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-white/15 hover:bg-white/25 active:scale-95 rounded-full border border-white/10 transition-all inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
-                <CheckSquare className="w-3.5 h-3.5 text-[#007AFF]" />
+                <CheckSquare className="w-3.5 h-3.5 text-[#007AFF] shrink-0" />
                 <span>เลือกงานที่ยังไม่เสร็จ</span>
               </button>
-              <span className="text-xs text-white/70 font-medium">
-                เลือกไว้ <span className="bg-white/20 text-white px-2 py-0.5 rounded-full font-mono font-bold text-xs">{selectedTaskKeys.length}</span> งาน
+              <span className="text-xs text-white/70 font-medium whitespace-nowrap">
+                เลือกไว้ <span className="bg-white/15 text-white px-2 py-0.5 rounded-full font-mono font-bold text-xs tabular-nums">{selectedTaskKeys.length}</span> งาน
               </span>
             </div>
 
-            <button
-              onClick={handleSyncFolders}
-              disabled={selectedTaskKeys.length === 0}
-              className="inline-flex items-center justify-center gap-2 px-5 py-2 text-xs sm:text-sm font-semibold text-white bg-[#007AFF] hover:bg-[#0066D6] active:scale-[0.98] rounded-full shadow-[0_4px_16px_rgba(0,122,255,0.4)] disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer"
-            >
-              <Sparkles className="w-4 h-4 text-white" />
-              <span>สร้างโฟลเดอร์ TH & INTER ({selectedTaskKeys.length} งาน)</span>
-            </button>
+            <div className="hidden sm:block w-px h-5 bg-white/15 shrink-0" />
+
+            <div className="flex items-center gap-2 shrink-0">
+              {(dirtyProductItems.length > 0 || isSavingAnyProduct) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void saveProductsBatch(
+                      dirtyProductItems.map(({ sheetName, row, product }) => ({
+                        sheetName,
+                        row,
+                        product,
+                      }))
+                    )
+                  }
+                  disabled={isSavingAnyProduct || dirtyProductItems.length === 0}
+                  className="flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#34C759] hover:bg-[#2DB34E] active:scale-[0.98] rounded-full shadow-[0_4px_14px_rgba(52,199,89,0.35)] disabled:opacity-50 disabled:cursor-not-allowed transition-all cursor-pointer"
+                  title="บันทึกช่อง Products ที่แก้ไขไว้ทั้งหมดลง Google Sheets โดยไม่สร้างโฟลเดอร์และไม่เปลี่ยนสถานะ"
+                >
+                  {isSavingAnyProduct ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-white shrink-0" />
+                      <span>กำลังบันทึก...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Save className="w-3.5 h-3.5 text-white shrink-0" />
+                      <span>บันทึก Products ({dirtyProductItems.length})</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              <button
+                onClick={handleSyncFolders}
+                disabled={selectedTaskKeys.length === 0}
+                className="flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#007AFF] hover:bg-[#0066D6] active:scale-[0.98] rounded-full shadow-[0_4px_16px_rgba(0,122,255,0.4)] disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-white shrink-0" />
+                <span>สร้างโฟลเดอร์ TH & INTER ({selectedTaskKeys.length} งาน)</span>
+              </button>
+            </div>
           </div>
         )}
       </aside>

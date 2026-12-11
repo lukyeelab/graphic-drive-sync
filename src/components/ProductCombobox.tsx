@@ -28,6 +28,13 @@ interface DropdownCoords {
   maxHeight: number;
 }
 
+interface TooltipCoords {
+  text: string;
+  top?: number;
+  bottom?: number;
+  left: number;
+}
+
 function filterAndRank(items: string[], queryLower: string): string[] {
   if (!queryLower) return items;
   const prefixMatches: string[] = [];
@@ -45,7 +52,11 @@ function filterAndRank(items: string[], queryLower: string): string[] {
   return [...prefixMatches, ...substringMatches];
 }
 
-function renderHighlightedMatch(text: string, query: string): React.ReactNode {
+function renderHighlightedMatch(
+  text: string,
+  query: string,
+  tone: "blue" | "red" = "blue"
+): React.ReactNode {
   const cleanQuery = query.trim();
   if (!cleanQuery) return text;
   const idx = text.toLowerCase().indexOf(cleanQuery.toLowerCase());
@@ -58,12 +69,41 @@ function renderHighlightedMatch(text: string, query: string): React.ReactNode {
   return (
     <>
       {before}
-      <mark className="bg-[#007AFF]/15 text-[#0066D6] font-bold rounded-xs px-0.5">
+      <mark
+        className={
+          tone === "red"
+            ? "bg-[#FF3B30]/18 text-[#B80012] font-bold rounded-xs px-0.5"
+            : "bg-[#007AFF]/15 text-[#0066D6] font-bold rounded-xs px-0.5"
+        }
+      >
         {match}
       </mark>
       {after}
     </>
   );
+}
+
+function computeTooltipCoords(anchorRect: DOMRect, text: string): TooltipCoords {
+  const viewportW = window.innerWidth;
+  const viewportH = window.innerHeight;
+  const estWidth = Math.min(320, Math.max(180, text.length * 7.5 + 24));
+  const clampedLeft = Math.max(8, Math.min(anchorRect.left, viewportW - estWidth - 8));
+  const spaceAbove = anchorRect.top;
+  const spaceBelow = viewportH - anchorRect.bottom;
+
+  if (spaceAbove >= 56 || spaceAbove >= spaceBelow) {
+    return {
+      text,
+      bottom: viewportH - anchorRect.top + 6,
+      left: clampedLeft,
+    };
+  }
+
+  return {
+    text,
+    top: anchorRect.bottom + 6,
+    left: clampedLeft,
+  };
 }
 
 export function ProductCombobox({
@@ -84,36 +124,19 @@ export function ProductCombobox({
   const [browseAll, setBrowseAll] = useState<boolean>(false);
   const [activeIndex, setActiveIndex] = useState<number>(-1);
   const [coords, setCoords] = useState<DropdownCoords | null>(null);
+  const [tooltip, setTooltip] = useState<TooltipCoords | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const portalRef = useRef<HTMLDivElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const pickCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastCommittedRef = useRef<string>(savedValue.trim());
-
-  useEffect(() => {
-    lastCommittedRef.current = savedValue.trim();
-  }, [savedValue]);
-
-  const clearPickTimer = useCallback(() => {
-    if (pickCommitTimerRef.current) {
-      clearTimeout(pickCommitTimerRef.current);
-      pickCommitTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      clearPickTimer();
-    };
-  }, [clearPickTimer]);
+  const optionTextRefs = useRef<Array<HTMLSpanElement | null>>([]);
 
   const queryTrimmed = value.trim();
   const queryLower = queryTrimmed.toLowerCase();
   const effectiveQuery = browseAll ? "" : queryLower;
 
-  const { matchedCategory, matchedOther, flatOptions, hasExactMatch } = useMemo(() => {
+  const { matchedCategory, matchedOther, flatOptions } = useMemo(() => {
     const catList = filterAndRank(categorySuggestions, effectiveQuery);
     const showOtherWhenEmpty = !effectiveQuery && catList.length === 0 && otherSuggestions.length > 0;
     const otherList = effectiveQuery
@@ -123,18 +146,29 @@ export function ProductCombobox({
       : [];
 
     const combined = [...catList, ...otherList];
-    const exactExists =
-      queryLower !== "" &&
-      (categorySuggestions.some((s) => s.toLowerCase() === queryLower) ||
-        otherSuggestions.some((s) => s.toLowerCase() === queryLower));
 
     return {
       matchedCategory: catList,
       matchedOther: otherList,
       flatOptions: combined,
-      hasExactMatch: exactExists,
     };
-  }, [categorySuggestions, otherSuggestions, effectiveQuery, queryLower]);
+  }, [categorySuggestions, otherSuggestions, effectiveQuery]);
+
+  const showTooltipIfTruncated = useCallback(
+    (textEl: HTMLElement | null, anchorEl: HTMLElement | null, fullText: string) => {
+      const clean = fullText.trim();
+      if (!textEl || !anchorEl || !clean) {
+        setTooltip(null);
+        return;
+      }
+      if (textEl.scrollWidth > textEl.clientWidth + 1) {
+        setTooltip(computeTooltipCoords(anchorEl.getBoundingClientRect(), clean));
+      } else {
+        setTooltip(null);
+      }
+    },
+    []
+  );
 
   const updateDropdownPosition = useCallback(() => {
     const el = inputRef.current;
@@ -149,7 +183,7 @@ export function ProductCombobox({
     const spaceAbove = Math.max(0, rect.top - topReserve);
     const openUpward = spaceBelow < 180 && spaceAbove > spaceBelow;
 
-    const desiredWidth = Math.min(Math.max(rect.width, 215), viewportW - 16);
+    const desiredWidth = Math.min(Math.max(rect.width, 245), viewportW - 16);
     const clampedLeft = Math.max(8, Math.min(rect.left, viewportW - desiredWidth - 8));
 
     if (openUpward) {
@@ -157,23 +191,26 @@ export function ProductCombobox({
         bottom: viewportH - rect.top + 6,
         left: clampedLeft,
         width: desiredWidth,
-        maxHeight: Math.min(220, Math.max(120, spaceAbove - 10)),
+        maxHeight: Math.min(240, Math.max(120, spaceAbove - 10)),
       });
     } else {
       setCoords({
         top: rect.bottom + 6,
         left: clampedLeft,
         width: desiredWidth,
-        maxHeight: Math.min(220, Math.max(120, spaceBelow - 10)),
+        maxHeight: Math.min(240, Math.max(120, spaceBelow - 10)),
       });
     }
   }, []);
 
   useEffect(() => {
     if (!isOpen) return;
-    updateDropdownPosition();
+    const rafId = requestAnimationFrame(() => {
+      updateDropdownPosition();
+    });
 
     const handleScrollOrResize = (event: Event) => {
+      setTooltip(null);
       if (portalRef.current && event.target instanceof Node && portalRef.current.contains(event.target)) {
         return;
       }
@@ -188,6 +225,7 @@ export function ProductCombobox({
       setIsOpen(false);
       setBrowseAll(false);
       setActiveIndex(-1);
+      setTooltip(null);
     };
 
     window.addEventListener("scroll", handleScrollOrResize, true);
@@ -195,6 +233,7 @@ export function ProductCombobox({
     document.addEventListener("mousedown", handleMouseDownOutside);
 
     return () => {
+      cancelAnimationFrame(rafId);
       window.removeEventListener("scroll", handleScrollOrResize, true);
       window.removeEventListener("resize", handleScrollOrResize);
       document.removeEventListener("mousedown", handleMouseDownOutside);
@@ -207,28 +246,15 @@ export function ProductCombobox({
     }
   }, [isOpen, activeIndex]);
 
-  const commitIfNeeded = useCallback(
-    (rawVal: string, forceRetry = false) => {
-      clearPickTimer();
-      const clean = rawVal.trim();
-      if (!forceRetry && clean === lastCommittedRef.current && saveStatus !== "error") {
-        return;
-      }
-      lastCommittedRef.current = clean;
-      onCommit(clean, forceRetry);
-    },
-    [clearPickTimer, onCommit, saveStatus]
-  );
-
   const handleSelectOption = useCallback(
     (option: string) => {
-      clearPickTimer();
       onChange(option);
       setIsOpen(false);
       setBrowseAll(false);
       setActiveIndex(-1);
+      setTooltip(null);
 
-      // คงโฟกัสและเลื่อนเคอร์เซอร์ไปท้ายคำ เพื่อให้พิมพ์เพิ่มเติมต่อได้ทันทีถ้าต้องการ
+      // คงโฟกัสและเลื่อนเคอร์เซอร์ไปท้ายคำ เพื่อให้พิมพ์เพิ่มเติมต่อได้ทันที และรอผู้ใช้กดปุ่มบันทึกเอง
       requestAnimationFrame(() => {
         const input = inputRef.current;
         if (input) {
@@ -241,18 +267,24 @@ export function ProductCombobox({
           }
         }
       });
-
-      // รอ 700ms ก่อนบันทึกอัตโนมัติ (ถ้าผู้ใช้พิมพ์ต่อทันที ตัวจับเวลานี้จะถูกยกเลิกอัตโนมัติ)
-      pickCommitTimerRef.current = setTimeout(() => {
-        pickCommitTimerRef.current = null;
-        const clean = option.trim();
-        if (clean !== lastCommittedRef.current || saveStatus === "error") {
-          lastCommittedRef.current = clean;
-          onCommit(clean, false);
-        }
-      }, 700);
     },
-    [clearPickTimer, onChange, onCommit, saveStatus]
+    [onChange]
+  );
+
+  const revealOptionTooltipByIndex = useCallback(
+    (idx: number) => {
+      requestAnimationFrame(() => {
+        const textEl = optionTextRefs.current[idx];
+        const btnEl = optionRefs.current[idx];
+        const opt = flatOptions[idx];
+        if (opt && textEl && btnEl) {
+          showTooltipIfTruncated(textEl, btnEl, opt);
+        } else {
+          setTooltip(null);
+        }
+      });
+    },
+    [flatOptions, showTooltipIfTruncated]
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -260,9 +292,13 @@ export function ProductCombobox({
       e.preventDefault();
       if (!isOpen) {
         setIsOpen(true);
-        setActiveIndex(flatOptions.length > 0 ? 0 : -1);
+        const nextIdx = flatOptions.length > 0 ? 0 : -1;
+        setActiveIndex(nextIdx);
+        if (nextIdx >= 0) revealOptionTooltipByIndex(nextIdx);
       } else if (flatOptions.length > 0) {
-        setActiveIndex((prev) => (prev + 1) % flatOptions.length);
+        const nextIdx = (activeIndex + 1) % flatOptions.length;
+        setActiveIndex(nextIdx);
+        revealOptionTooltipByIndex(nextIdx);
       }
       return;
     }
@@ -271,9 +307,13 @@ export function ProductCombobox({
       e.preventDefault();
       if (!isOpen) {
         setIsOpen(true);
-        setActiveIndex(flatOptions.length > 0 ? flatOptions.length - 1 : -1);
+        const nextIdx = flatOptions.length > 0 ? flatOptions.length - 1 : -1;
+        setActiveIndex(nextIdx);
+        if (nextIdx >= 0) revealOptionTooltipByIndex(nextIdx);
       } else if (flatOptions.length > 0) {
-        setActiveIndex((prev) => (prev <= 0 ? flatOptions.length - 1 : prev - 1));
+        const nextIdx = activeIndex <= 0 ? flatOptions.length - 1 : activeIndex - 1;
+        setActiveIndex(nextIdx);
+        revealOptionTooltipByIndex(nextIdx);
       }
       return;
     }
@@ -287,18 +327,19 @@ export function ProductCombobox({
         setIsOpen(false);
         setBrowseAll(false);
         setActiveIndex(-1);
-        commitIfNeeded(value, saveStatus === "error");
+        setTooltip(null);
       }
       return;
     }
 
     if (e.key === "Escape") {
-      if (isOpen) {
+      if (isOpen || tooltip) {
         e.preventDefault();
         e.stopPropagation();
         setIsOpen(false);
         setBrowseAll(false);
         setActiveIndex(-1);
+        setTooltip(null);
       }
       return;
     }
@@ -307,6 +348,7 @@ export function ProductCombobox({
       setIsOpen(false);
       setBrowseAll(false);
       setActiveIndex(-1);
+      setTooltip(null);
     }
   };
 
@@ -336,35 +378,46 @@ export function ProductCombobox({
           aria-activedescendant={activeOptionId}
           autoComplete="off"
           value={value}
+          title={value.trim() ? value : undefined}
+          onMouseEnter={() => {
+            if (!isOpen && value.trim() !== "") {
+              showTooltipIfTruncated(inputRef.current, inputRef.current, value);
+            }
+          }}
+          onMouseLeave={() => {
+            if (!isOpen) setTooltip(null);
+          }}
           onFocus={() => {
             onFocusChange?.(true);
             setIsOpen(true);
             setBrowseAll(false);
             setActiveIndex(-1);
+            setTooltip(null);
           }}
           onBlur={() => {
             onFocusChange?.(false);
             setIsOpen(false);
             setBrowseAll(false);
             setActiveIndex(-1);
-            commitIfNeeded(value, false);
+            setTooltip(null);
           }}
           onChange={(e) => {
-            clearPickTimer();
-            const nextVal = e.target.value;
-            onChange(nextVal);
+            onChange(e.target.value);
             setBrowseAll(false);
             setIsOpen(true);
             setActiveIndex(-1);
+            setTooltip(null);
           }}
           onKeyDown={handleKeyDown}
           placeholder="พิมพ์/เลือก Products..."
-          className={`w-full px-3 py-1.5 text-xs font-medium bg-[#767680]/[0.06] hover:bg-[#767680]/[0.1] focus:bg-white border rounded-xl focus:outline-hidden focus:ring-2 transition-all pr-12 text-[#1C1C1E] placeholder-[#8E8E93] shadow-2xs ${
+          className={`w-full px-3 py-1.5 text-xs font-medium focus:bg-white border rounded-xl focus:outline-hidden focus:ring-2 transition-all pr-13 text-[#1C1C1E] placeholder-[#8E8E93] shadow-2xs ${
             saveStatus === "error"
-              ? "border-[#FF3B30]/50 focus:border-[#FF3B30] focus:ring-[#FF3B30]/20"
+              ? "bg-[#FF3B30]/[0.04] border-[#FF3B30]/50 focus:border-[#FF3B30] focus:ring-[#FF3B30]/20"
               : saveStatus === "saved"
-              ? "border-[#34C759]/40 focus:border-[#007AFF] focus:ring-[#007AFF]/20"
-              : "border-black/[0.06] focus:border-[#007AFF] focus:ring-[#007AFF]/20"
+              ? "bg-[#34C759]/[0.05] border-[#34C759]/40 focus:border-[#007AFF] focus:ring-[#007AFF]/20"
+              : isDirty
+              ? "bg-[#007AFF]/[0.05] hover:bg-[#007AFF]/[0.08] border-[#007AFF]/45 focus:border-[#007AFF] focus:ring-[#007AFF]/20"
+              : "bg-[#767680]/[0.06] hover:bg-[#767680]/[0.1] border-black/[0.06] focus:border-[#007AFF] focus:ring-[#007AFF]/20"
           }`}
         />
 
@@ -383,7 +436,7 @@ export function ProductCombobox({
               tabIndex={-1}
               onMouseDown={(e) => {
                 e.preventDefault();
-                commitIfNeeded(value, true);
+                onCommit(value.trim(), true);
               }}
               className="p-0.5 text-[#FF3B30] hover:bg-[#FF3B30]/10 rounded-md transition-colors cursor-pointer"
               title={saveError ? `บันทึกไม่สำเร็จ: ${saveError} (คลิกเพื่อลองใหม่)` : "บันทึกไม่สำเร็จ คลิกเพื่อลองใหม่"}
@@ -399,13 +452,14 @@ export function ProductCombobox({
                 e.preventDefault();
                 setIsOpen(false);
                 setBrowseAll(false);
-                commitIfNeeded(value, false);
+                setTooltip(null);
+                onCommit(value.trim(), false);
               }}
-              className="p-0.5 text-[#007AFF] hover:bg-[#007AFF]/10 rounded-md transition-colors cursor-pointer"
-              title="บันทึก Products ลงชีตทันที (หรือกด Enter)"
-              aria-label="บันทึก Products"
+              className="p-1 bg-[#007AFF] hover:bg-[#0066D6] text-white rounded-lg transition-colors cursor-pointer shadow-2xs"
+              title="กดเพื่อบันทึกช่องนี้ลง Google Sheets ทันที"
+              aria-label="บันทึก Products ช่องนี้"
             >
-              <Check className="w-3.5 h-3.5" />
+              <Check className="w-3 h-3" />
             </button>
           ) : saveStatus === "saved" ? (
             <span
@@ -422,6 +476,7 @@ export function ProductCombobox({
             tabIndex={-1}
             onMouseDown={(e) => {
               e.preventDefault();
+              setTooltip(null);
               if (isOpen && browseAll) {
                 setIsOpen(false);
                 setBrowseAll(false);
@@ -460,6 +515,7 @@ export function ProductCombobox({
             aria-label={`ตัวเลือก Products สำหรับหมวด ${category}`}
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
+            onMouseLeave={() => setTooltip(null)}
             style={{
               position: "fixed",
               top: coords.top,
@@ -490,8 +546,13 @@ export function ProductCombobox({
                       }}
                       type="button"
                       role="option"
+                      title={opt}
                       aria-selected={isActive || isCurrent}
-                      onMouseEnter={() => setActiveIndex(idx)}
+                      onMouseEnter={() => {
+                        setActiveIndex(idx);
+                        showTooltipIfTruncated(optionTextRefs.current[idx], optionRefs.current[idx], opt);
+                      }}
+                      onMouseLeave={() => setTooltip(null)}
                       onMouseDown={(e) => {
                         e.preventDefault();
                         handleSelectOption(opt);
@@ -504,7 +565,12 @@ export function ProductCombobox({
                           : "text-[#1C1C1E] hover:bg-black/[0.04]"
                       }`}
                     >
-                      <span className="truncate">
+                      <span
+                        ref={(el) => {
+                          optionTextRefs.current[idx] = el;
+                        }}
+                        className="truncate min-w-0 flex-1"
+                      >
                         {renderHighlightedMatch(opt, effectiveQuery)}
                       </span>
                       {isCurrent && <Check className="w-3 h-3 text-[#34C759] shrink-0" />}
@@ -515,10 +581,17 @@ export function ProductCombobox({
             )}
 
             {matchedOther.length > 0 && (
-              <div className={matchedCategory.length > 0 ? "mt-1 pt-1 border-t border-[#E5E5EA]" : ""}>
-                <div className="px-2 py-1 text-[10px] font-semibold text-[#8E8E93] flex items-center justify-between">
-                  <span>{matchedCategory.length > 0 ? "จากหมวดอื่น" : "โปรดักส์ที่เคยใช้"}</span>
-                  <span className="text-[10px] font-mono text-[#8E8E93] bg-black/[0.05] px-1.5 py-0.2 rounded-full">
+              <div className={matchedCategory.length > 0 ? "mt-1 pt-1 border-t border-[#FF3B30]/20" : ""}>
+                <div className="px-2 py-1 text-[10px] font-semibold text-[#D70015] flex items-center justify-between gap-1.5">
+                  <span className="inline-flex items-center gap-1.5 truncate">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#FF3B30] shrink-0" />
+                    <span className="truncate">
+                      {matchedCategory.length > 0
+                        ? "จากหมวดอื่น"
+                        : "จากหมวดอื่น (หมวดนี้ยังไม่เคยใช้)"}
+                    </span>
+                  </span>
+                  <span className="text-[10px] font-mono text-[#D70015] bg-[#FF3B30]/12 px-1.5 py-0.2 rounded-full shrink-0">
                     {matchedOther.length}
                   </span>
                 </div>
@@ -535,24 +608,34 @@ export function ProductCombobox({
                       }}
                       type="button"
                       role="option"
+                      title={opt}
                       aria-selected={isActive || isCurrent}
-                      onMouseEnter={() => setActiveIndex(flatIdx)}
+                      onMouseEnter={() => {
+                        setActiveIndex(flatIdx);
+                        showTooltipIfTruncated(optionTextRefs.current[flatIdx], optionRefs.current[flatIdx], opt);
+                      }}
+                      onMouseLeave={() => setTooltip(null)}
                       onMouseDown={(e) => {
                         e.preventDefault();
                         handleSelectOption(opt);
                       }}
                       className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-colors flex items-center justify-between gap-2 cursor-pointer ${
                         isActive
-                          ? "bg-[#007AFF]/12 text-[#0066D6] font-semibold"
+                          ? "bg-[#FF3B30]/14 text-[#D70015] font-semibold"
                           : isCurrent
-                          ? "bg-[#34C759]/10 text-[#1C1C1E] font-semibold"
-                          : "text-[#3A3A3C] hover:bg-black/[0.04]"
+                          ? "bg-[#FF3B30]/10 text-[#D70015] font-semibold"
+                          : "text-[#D70015] hover:bg-[#FF3B30]/[0.08]"
                       }`}
                     >
-                      <span className="truncate">
-                        {renderHighlightedMatch(opt, effectiveQuery)}
+                      <span
+                        ref={(el) => {
+                          optionTextRefs.current[flatIdx] = el;
+                        }}
+                        className="truncate min-w-0 flex-1"
+                      >
+                        {renderHighlightedMatch(opt, effectiveQuery, "red")}
                       </span>
-                      {isCurrent && <Check className="w-3 h-3 text-[#34C759] shrink-0" />}
+                      {isCurrent && <Check className="w-3 h-3 text-[#D70015] shrink-0" />}
                     </button>
                   );
                 })}
@@ -562,26 +645,28 @@ export function ProductCombobox({
             {flatOptions.length === 0 && (
               <div className="px-2.5 py-2 text-[11px] text-[#8E8E93] text-center">
                 {queryTrimmed
-                  ? `ไม่พบชื่อซ้ำ — กด Enter เพื่อบันทึก "${queryTrimmed}"`
+                  ? `พิมพ์เสร็จแล้วกดปุ่มบันทึกเพื่อส่ง "${queryTrimmed}"`
                   : "ยังไม่มีรายการโปรดักส์ พิมพ์ชื่อใหม่ได้เลย"}
               </div>
             )}
+          </div>,
+          document.body
+        )}
 
-            {queryTrimmed && !hasExactMatch && flatOptions.length > 0 && (
-              <button
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  setIsOpen(false);
-                  setBrowseAll(false);
-                  setActiveIndex(-1);
-                  commitIfNeeded(queryTrimmed, false);
-                }}
-                className="mt-1 pt-1.5 border-t border-[#E5E5EA] w-full text-left px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-[#007AFF] hover:bg-[#007AFF]/10 transition-colors cursor-pointer truncate"
-              >
-                + บันทึก &quot;{queryTrimmed}&quot;
-              </button>
-            )}
+      {tooltip &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            aria-hidden="true"
+            style={{
+              position: "fixed",
+              top: tooltip.top,
+              bottom: tooltip.bottom,
+              left: tooltip.left,
+            }}
+            className="z-[60] pointer-events-none bg-[#1C1C1E]/95 text-white text-xs font-medium px-3 py-1.5 rounded-xl shadow-[0_8px_24px_rgba(0,0,0,0.22)] border border-white/10 max-w-[320px] break-words leading-snug"
+          >
+            {tooltip.text}
           </div>,
           document.body
         )}

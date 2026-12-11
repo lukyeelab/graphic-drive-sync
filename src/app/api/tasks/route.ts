@@ -267,7 +267,7 @@ export async function GET(req: NextRequest) {
       .filter(Boolean);
 
     // หากมี knownHashes ให้ส่งไปตรวจสอบที่ GAS ตรงๆ โดยไม่ใช้ serverTasksCache เพื่อทำ Delta Sync ที่แม่นยำ
-    const cacheKey = `tasks_${requestedSheets.sort().join(",")}_${assignee || "ALL"}_${pendingOnly}`;
+    const cacheKey = `tasks_${[...requestedSheets].sort().join(",")}_${assignee || "ALL"}_${pendingOnly}`;
     const cachedEntry = serverTasksCache.get(cacheKey);
 
     if (!isForce && !knownHashes && cachedEntry && Date.now() - cachedEntry.timestamp < CACHE_TTL_MS) {
@@ -289,7 +289,7 @@ export async function GET(req: NextRequest) {
       targetUrl.searchParams.set("assignee", assignee);
       targetUrl.searchParams.set("pendingOnly", "false");
       if (isForce) targetUrl.searchParams.set("force", "true");
-      if (knownHashes) targetUrl.searchParams.set("knownHashes", knownHashes);
+      if (!isForce && knownHashes) targetUrl.searchParams.set("knownHashes", knownHashes);
 
       const res = await fetch(targetUrl.toString(), {
         method: "GET",
@@ -314,14 +314,14 @@ export async function GET(req: NextRequest) {
     } 
     // 2. กรณีเลือกแผ่นงานเดียว หรือส่งหลายแผ่นงานพร้อมกัน (รวมถึง Delta Sync)
     else {
-      // หากมี knownHashes หรือ Force ให้ยิงรวมชุดเดียวไปที่ GAS เลยเพื่อทำ Delta Sync พร้อมกัน
+      // หากมี knownHashes หรือ Force ให้ยิงรวมชุดเดียวไปที่ GAS เลย
       const targetUrl = new URL(gasUrl);
       targetUrl.searchParams.set("action", action);
       targetUrl.searchParams.set("sheet", requestedSheets.join(","));
       targetUrl.searchParams.set("assignee", assignee);
       targetUrl.searchParams.set("pendingOnly", "false");
       if (isForce) targetUrl.searchParams.set("force", "true");
-      if (knownHashes) targetUrl.searchParams.set("knownHashes", knownHashes);
+      if (!isForce && knownHashes) targetUrl.searchParams.set("knownHashes", knownHashes);
 
       const res = await fetch(targetUrl.toString(), {
         method: "GET",
@@ -354,38 +354,58 @@ export async function GET(req: NextRequest) {
         return true;
       });
 
-      // จัดการลิงก์ใบบรีฟ ให้เปิดตรงเข้า Google Slides Presentation 100%
+      // จัดการลิงก์ใบบรีฟ โดยคง URL ต้นฉบับทุกชนิด (Slides #slide=, .pptx, Docs, Sheets, PDF, Drive Folder, Canva)
+      // และไม่สร้างปุ่ม "ใบบรีฟ" ปลอมเมื่อแถวไม่มีลิงก์/ชื่อบรีฟจริง
+      const isGenericBriefLabel = (val: string) => {
+        const c = val.trim().toLowerCase();
+        return !c || c === "-" || c === "–" || c === "—" || c === "ใบบรีฟ" || c === "บรีฟ" || c === "brief";
+      };
+
       tasks = tasks.map((t: any) => {
         let briefLink = (t.briefLink || "").trim();
         let briefTitle = (t.briefTitle || "").trim();
 
-        // 1. ถ้ามี fileId ใน Google Drive อยู่ใน briefLink หรือ briefTitle แปลงเป็น docs.google.com/presentation/d/.../edit ทันที
-        const dMatch =
-          briefLink.match(/\/d\/([-\w]{25,})/i) ||
-          briefLink.match(/[?&]id=([-\w]{25,})/i) ||
-          briefTitle.match(/\/d\/([-\w]{25,})/i) ||
-          briefTitle.match(/[?&]id=([-\w]{25,})/i);
+        if (briefLink === "-" || briefLink === "–" || briefLink === "—") {
+          briefLink = "";
+        }
+        if (briefLink.startsWith("docs.google.com/") || briefLink.startsWith("drive.google.com/")) {
+          briefLink = "https://" + briefLink;
+        }
 
-        if (dMatch && dMatch[1]) {
-          briefLink = `https://docs.google.com/presentation/d/${dMatch[1]}/edit`;
-        } 
-        // 2. ถ้าไม่มีลิงก์ตรงๆ แต่มีชื่อใบบรีฟ ให้วิ่งผ่าน /api/brief เพื่อค้นหาและ redirect เข้า Google Slides 100%
-        else if (!briefLink.startsWith("http://") && !briefLink.startsWith("https://")) {
-          if (briefTitle && briefTitle !== "-") {
+        const hasDirectUrl =
+          briefLink.startsWith("http://") || briefLink.startsWith("https://");
+
+        // หากไม่มีลิงก์ตรงๆ แต่ briefTitle เองเป็น URL ให้ใช้ URL นั้นตรงๆ
+        if (!hasDirectUrl) {
+          if (briefTitle.startsWith("http://") || briefTitle.startsWith("https://")) {
+            briefLink = briefTitle;
+          } else if (briefTitle.startsWith("docs.google.com/") || briefTitle.startsWith("drive.google.com/")) {
+            briefLink = "https://" + briefTitle;
+          } else if (!isGenericBriefLabel(briefTitle)) {
             briefLink = `/api/brief?title=${encodeURIComponent(briefTitle)}&category=${encodeURIComponent(
               t.category || ""
             )}`;
-          } else if (briefLink) {
+          } else if (!isGenericBriefLabel(briefLink)) {
             briefTitle = briefLink;
             briefLink = `/api/brief?title=${encodeURIComponent(briefTitle)}&category=${encodeURIComponent(
               t.category || ""
             )}`;
+          } else {
+            briefLink = "";
+            briefTitle = "";
           }
         }
 
-        // ปรับแต่งชื่อหัวข้อให้กระชับ ไม่แสดงเป็น URL ขนาดยาว
+        // ตั้งชื่อปุ่มให้กระชับ: ใช้ "ใบบรีฟ" เฉพาะกรณีที่มีลิงก์จริงแต่ชื่อว่างหรือเป็น URL ยาวเท่านั้น
         let displayTitle = briefTitle;
-        if (!displayTitle || displayTitle === "-" || displayTitle.startsWith("http://") || displayTitle.startsWith("https://")) {
+        if (!briefLink) {
+          displayTitle = "";
+        } else if (
+          !displayTitle ||
+          displayTitle === "-" ||
+          displayTitle.startsWith("http://") ||
+          displayTitle.startsWith("https://")
+        ) {
           displayTitle = "ใบบรีฟ";
         }
 
@@ -410,11 +430,13 @@ export async function GET(req: NextRequest) {
         checksums: responseChecksums,
       };
 
-      // บันทึกเข้า Memory Cache
-      serverTasksCache.set(cacheKey, {
-        data: responsePayload,
-        timestamp: Date.now(),
-      });
+      // บันทึกเข้า Memory Cache เฉพาะผลเต็ม (ห้ามแคชผล Delta Sync ที่มี knownHashes / unchangedSheets เพื่อป้องกันแคชปนเปื้อน)
+      if (!knownHashes && responseUnchangedSheets.length === 0) {
+        serverTasksCache.set(cacheKey, {
+          data: responsePayload,
+          timestamp: Date.now(),
+        });
+      }
 
       return NextResponse.json(responsePayload);
     }

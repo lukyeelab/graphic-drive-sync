@@ -33,7 +33,7 @@ export interface ProductCatalogRecord {
 }
 
 const DB_NAME = "GraphicDriveSyncDB";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_NAME = "sheets_store";
 const PRODUCTS_STORE_NAME = "products_catalog_store";
 
@@ -182,7 +182,7 @@ export function openSyncDB(): Promise<IDBDatabase> {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: "sheetName" });
-      } else if (event.oldVersion < 3) {
+      } else if (event.oldVersion < 4) {
         const tx = request.transaction;
         if (tx) {
           tx.objectStore(STORE_NAME).clear();
@@ -192,7 +192,13 @@ export function openSyncDB(): Promise<IDBDatabase> {
         db.createObjectStore(PRODUCTS_STORE_NAME, { keyPath: "categoryKey" });
       }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => {
+        db.close();
+      };
+      resolve(db);
+    };
     request.onerror = () => reject(request.error);
   });
 }
