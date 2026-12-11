@@ -24,7 +24,7 @@ export interface SheetCacheRecord {
 }
 
 const DB_NAME = "GraphicDriveSyncDB";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = "sheets_store";
 
 /**
@@ -36,10 +36,15 @@ export function openSyncDB(): Promise<IDBDatabase> {
       return reject(new Error("IndexedDB is not supported in this environment"));
     }
     const request = window.indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: "sheetName" });
+      } else if (event.oldVersion < 2) {
+        const tx = request.transaction;
+        if (tx) {
+          tx.objectStore(STORE_NAME).clear();
+        }
       }
     };
     request.onsuccess = () => resolve(request.result);

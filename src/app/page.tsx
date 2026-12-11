@@ -807,7 +807,7 @@ export default function HomePage() {
         ...t,
         interFolderUrl: hasLink ? (t.interFolderUrl || "") : "",
         isCompleted: reallyCompleted,
-        status: t.status || "", // ใช้สถานะตามจริงจาก Col L บนชีตเสมอ
+        status: t.status || "", // ใช้สถานะตามจริงจากคอลัมน์ Status บนชีตเสมอ
       };
     });
 
@@ -857,7 +857,7 @@ export default function HomePage() {
         ...t,
         interFolderUrl: hasLink ? (t.interFolderUrl || "") : "",
         isCompleted: reallyCompleted,
-        status: t.status || "", // ใช้สถานะตามจริงจาก Col L บนชีตเสมอ
+        status: t.status || "", // ใช้สถานะตามจริงจากคอลัมน์ Status บนชีตเสมอ
       };
     });
 
@@ -2591,7 +2591,7 @@ export default function HomePage() {
                                   return (
                                     <span
                                       className={`inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border ${dayInfo.bg} ${dayInfo.text} ${dayInfo.border} shadow-2xs`}
-                                      title={`วันที่จ่ายงาน (Col K): ${dayInfo.name} ที่ ${rawDate}`}
+                                      title={`วันที่จ่ายงาน: ${dayInfo.name} ที่ ${rawDate}`}
                                     >
                                       <span className="font-bold">{dayInfo.short}</span>
                                       <span className="font-semibold tabular-nums">{rawDate}</span>
@@ -2601,7 +2601,7 @@ export default function HomePage() {
                                 return (
                                   <span
                                     className="inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold text-[#1C1C1E] bg-[#F2F2F7] border border-black/[0.06] shadow-2xs"
-                                    title={`วันที่จ่ายงาน (Col K): ${rawDate}`}
+                                    title={`วันที่จ่ายงาน: ${rawDate}`}
                                   >
                                     <Calendar className="w-3 h-3 text-[#007AFF] shrink-0" />
                                     <span className="tabular-nums">{rawDate}</span>

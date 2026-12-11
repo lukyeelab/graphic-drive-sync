@@ -37,9 +37,114 @@ const FOLDER_CHILDREN_CACHE = {};
 const CATEGORY_INFO_CACHE = {};
 const DATE_FORMAT_CACHE = {};
 const B64_KEY_CACHE = {};
+const SHEET_COL_MAP_CACHE = {};
 let CACHED_OAUTH_TOKEN = null;
 let CACHED_SPREADSHEET_ID = null;
 let CACHED_ACTIVE_SS = null;
+
+/**
+ * คืนค่าตำแหน่งคอลัมน์เริ่มต้น (1-based) ตามโครงสร้างเดิม
+ */
+function getDefaultColumnMap() {
+  return {
+    category: CONFIG.COL_CATEGORY_NAME, // 3 (C)
+    brief: CONFIG.COL_BRIEF_LINK,       // 4 (D)
+    no: CONFIG.COL_NO,                  // 5 (E)
+    upload: CONFIG.COL_UPLOAD_LINK,     // 6 (F)
+    team: CONFIG.COL_TEAM,              // 9 (I)
+    assignee: CONFIG.COL_ASSIGNEE,      // 10 (J)
+    assignDate: CONFIG.COL_ASSIGN_DATE, // 11 (K)
+    status: CONFIG.COL_STATUS,          // 12 (L)
+    receiver: CONFIG.COL_RECEIVER,      // 14 (N)
+  };
+}
+
+/**
+ * แปลงเลขคอลัมน์ (1-based) เป็นตัวอักษรคอลัมน์แบบ A1 เช่น 1->A, 6->F, 12->L, 13->M
+ */
+function colNumberToLetter(colNum) {
+  let n = Math.max(1, parseInt(colNum, 10) || 1);
+  let letter = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letter;
+}
+
+/**
+ * ตรวจจับตำแหน่งคอลัมน์จริงจากแถวหัวตาราง (เช่น แถว 2 และแถว 3) แบบ Dynamic ต่อแผ่นงาน
+ * รองรับทั้งฟอร์มเก่า (1-10 ธค) และฟอร์มใหม่ที่มีคอลัมน์ Products แทรก (11 ธค เป็นต้นไป)
+ */
+function detectSheetColumnMapFromRows(headerRows, colOffset) {
+  const offset = colOffset || 1;
+  const map = getDefaultColumnMap();
+  if (!Array.isArray(headerRows) || headerRows.length === 0) {
+    return map;
+  }
+
+  const found = {};
+  for (let r = 0; r < headerRows.length; r++) {
+    const row = headerRows[r];
+    if (!Array.isArray(row)) continue;
+    for (let c = 0; c < row.length; c++) {
+      const raw = (row[c] || "").toString().trim();
+      if (!raw) continue;
+      const norm = raw.replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/\s+/g, "").toLowerCase();
+      const colNum = offset + c;
+
+      if (!found.brief && (norm.includes("ใบบรีฟ") || norm === "บรีฟ" || norm === "brief")) {
+        map.brief = colNum;
+        found.brief = true;
+      } else if (!found.no && (norm === "no." || norm === "no" || norm === "ลำดับ")) {
+        map.no = colNum;
+        found.no = true;
+      } else if (!found.upload && (norm.includes("อัปไฟล์") || norm.includes("อัพไฟล์") || norm.includes("linkอัป"))) {
+        map.upload = colNum;
+        found.upload = true;
+      } else if (!found.team && (norm === "ทีม" || norm === "team")) {
+        map.team = colNum;
+        found.team = true;
+      } else if (!found.assignee && (norm.includes("ผู้รับงาน") || norm === "กราฟิก" || norm === "ผู้รับผิดชอบ" || norm === "assignee")) {
+        map.assignee = colNum;
+        found.assignee = true;
+      } else if (!found.assignDate && (norm.includes("วันที่จ่ายงาน") || norm.includes("วันจ่ายงาน") || norm === "วันที่จ่าย")) {
+        map.assignDate = colNum;
+        found.assignDate = true;
+      } else if (!found.status && (norm.startsWith("status") || norm.includes("สถานะ"))) {
+        map.status = colNum;
+        found.status = true;
+      } else if (!found.receiver && (norm.includes("ชื่อคนรับ") || norm === "คนรับ")) {
+        map.receiver = colNum;
+        found.receiver = true;
+      }
+    }
+  }
+
+  return map;
+}
+
+/**
+ * อ่านหัวตารางแถว 2-3 สดจากแผ่นงานเพื่อหาตำแหน่งคอลัมน์จริง (แคชเฉพาะในหน่วยความจำรอบรันปัจจุบัน)
+ */
+function getSheetColumnMap(sheet) {
+  if (!sheet) return getDefaultColumnMap();
+  const sName = sheet.getName();
+  if (SHEET_COL_MAP_CACHE[sName]) {
+    return SHEET_COL_MAP_CACHE[sName];
+  }
+  try {
+    const maxCols = Math.min(Math.max(sheet.getLastColumn(), 1), 20);
+    const headerRows = sheet.getRange(2, 1, 2, maxCols).getValues();
+    const colMap = detectSheetColumnMapFromRows(headerRows, 1);
+    SHEET_COL_MAP_CACHE[sName] = colMap;
+    return colMap;
+  } catch (e) {
+    Logger.log("getSheetColumnMap fallback for " + sName + ": " + e.message);
+    return getDefaultColumnMap();
+  }
+}
 
 /**
  * ดึง OAuth Token โดยจำค่าไว้ในตัวแปรตลอดรอบรัน (ไม่ต้องเรียก ScriptApp ซ้ำ)
@@ -967,7 +1072,7 @@ function getSheetSmartChipsMap(spreadsheetId, sheetName, lastRow) {
   const chipMap = {};
   try {
     const token = getFastOAuthToken();
-    const encodedRange = encodeURIComponent(`'${sheetName}'!A1:N${lastRow}`);
+    const encodedRange = encodeURIComponent(`'${sheetName}'!A1:R${lastRow}`);
     const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?ranges=${encodedRange}&fields=sheets(data(rowData(values(chipRuns))))`;
     
     const res = UrlFetchApp.fetch(apiUrl, {
@@ -1154,9 +1259,15 @@ function getMonthlyRootFolders(sheet) {
     } catch (e) {}
   }
 
-  const chipUris = getExactCellsSmartChipUrisBatch(ssId, sheetName, ["F3", "G3"]);
-  let thFolder = getDriveFolderFromExactCell(sheet, 3, 6, "F3", chipUris["F3"] || null);
-  let interFolder = getDriveFolderFromExactCell(sheet, 3, 7, "G3", chipUris["G3"] || null);
+  const colMap = getSheetColumnMap(sheet);
+  const thCol = colMap.upload;
+  const interCol = colMap.upload + 1;
+  const thA1 = colNumberToLetter(thCol) + CONFIG.HEADER_ROW;
+  const interA1 = colNumberToLetter(interCol) + CONFIG.HEADER_ROW;
+
+  const chipUris = getExactCellsSmartChipUrisBatch(ssId, sheetName, [thA1, interA1]);
+  let thFolder = getDriveFolderFromExactCell(sheet, CONFIG.HEADER_ROW, thCol, thA1, chipUris[thA1] || null);
+  let interFolder = getDriveFolderFromExactCell(sheet, CONFIG.HEADER_ROW, interCol, interA1, chipUris[interA1] || null);
 
   const dateInfo = parseDateFormats(sheetName);
   const thDynamicNames = [
@@ -1182,12 +1293,12 @@ function getMonthlyRootFolders(sheet) {
   ];
 
   if (!thFolder) {
-    const f3Val = sheet.getRange(3, 6).getValue()?.toString() || "";
+    const f3Val = sheet.getRange(CONFIG.HEADER_ROW, thCol).getValue()?.toString() || "";
     thFolder = findFolderByNameSmart(f3Val, thDynamicNames);
   }
 
   if (!interFolder) {
-    const g3Val = sheet.getRange(3, 7).getValue()?.toString() || "";
+    const g3Val = sheet.getRange(CONFIG.HEADER_ROW, interCol).getValue()?.toString() || "";
     interFolder = findFolderByNameSmart(g3Val, interDynamicNames);
   }
 
@@ -1200,12 +1311,12 @@ function getMonthlyRootFolders(sheet) {
     const interLooksTh = isThMonthlyFolderName(interName);
 
     if (thLooksInter && (interLooksTh || !interFolder)) {
-      Logger.log(`[Anti-Swap] สลับกลับตำแหน่งที่ถูกต้อง: F3="${thName}" (เป็น INTER), G3="${interName}" (เป็น TH)`);
+      Logger.log(`[Anti-Swap] สลับกลับตำแหน่งที่ถูกต้อง: ${thA1}="${thName}" (เป็น INTER), ${interA1}="${interName}" (เป็น TH)`);
       const temp = thFolder;
       thFolder = interFolder;
       interFolder = temp;
     } else if (interLooksTh && !thLooksTh) {
-      Logger.log(`[Anti-Swap] ตรวจพบว่า G3 เป็น TH: G3="${interName}"`);
+      Logger.log(`[Anti-Swap] ตรวจพบว่า ${interA1} เป็น TH: ${interA1}="${interName}"`);
       const temp = thFolder;
       thFolder = interFolder;
       interFolder = temp;
@@ -1213,8 +1324,8 @@ function getMonthlyRootFolders(sheet) {
   }
 
   if (!thFolder) {
-    const f3Val = sheet.getRange(3, 6).getValue() || "";
-    throw new Error(`ไม่พบโฟลเดอร์ Google Drive ของ TH ในช่อง F3 (ค่าในช่องคือ "${f3Val}") กรุณาตรวจสอบว่ามีโฟลเดอร์ชื่อ เดือน 11 หรือ ใบขาย พ.ย. NOV 69 ใน Google Drive`);
+    const f3Val = sheet.getRange(CONFIG.HEADER_ROW, thCol).getValue() || "";
+    throw new Error(`ไม่พบโฟลเดอร์ Google Drive ของ TH ในช่อง ${thA1} (ค่าในช่องคือ "${f3Val}") กรุณาตรวจสอบว่ามีโฟลเดอร์ชื่อ เดือน 11 หรือ ใบขาย พ.ย. NOV 69 ใน Google Drive`);
   }
 
   try {
@@ -1258,10 +1369,28 @@ function fetchSheetNamesViaApiFast(spreadsheetId) {
   return allSheets.map(s => s.getName()).filter(n => n.trim() !== "TEM");
 }
 
+function isValidStaffName(val) {
+  if (!val) return false;
+  const s = val.toString().trim();
+  if (
+    !s ||
+    s === "-" ||
+    s === "ผู้รับงาน" ||
+    s === "กราฟิก" ||
+    s === "ชื่อ" ||
+    s === "ทีม" ||
+    s === "undefined" ||
+    /^[AB]\s*TH$/i.test(s)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function getInitialMetadata(force) {
   const cache = CacheService.getScriptCache();
   if (!force) {
-    const cachedMeta = cache.get("INITIAL_METADATA_V6");
+    const cachedMeta = cache.get("INITIAL_METADATA_V7");
     if (cachedMeta) {
       try {
         return JSON.parse(cachedMeta);
@@ -1279,25 +1408,34 @@ function getInitialMetadata(force) {
     return t !== "TEM" && /^\d+\s*[\u0E00-\u0E7F]/.test(t);
   });
   const sheetsToCheck = dateSheets.length > 0 ? dateSheets.slice(0, 40) : sortedForStaff.slice(0, 40);
+  const dataOffset = Math.max(0, CONFIG.DATA_START_ROW - 2);
   let apiFetched = false;
+
+  const collectStaffFromValueRanges = function(valueRanges) {
+    for (let i = 0; i < valueRanges.length; i++) {
+      const rows = valueRanges[i].values || [];
+      if (rows.length <= dataOffset) continue;
+      const colMap = detectSheetColumnMapFromRows(rows.slice(0, dataOffset), 9);
+      const assigneeIdx = colMap.assignee - 9;
+      if (assigneeIdx < 0) continue;
+      for (let r = dataOffset; r < rows.length; r++) {
+        const val = (rows[r] && rows[r][assigneeIdx] !== undefined ? rows[r][assigneeIdx] : "").toString().trim();
+        if (isValidStaffName(val)) {
+          staffSet[val] = true;
+        }
+      }
+    }
+  };
 
   if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && Sheets.Spreadsheets.Values && typeof Sheets.Spreadsheets.Values.batchGet === "function") {
     try {
-      const ranges = sheetsToCheck.map(n => `'${n}'!J${CONFIG.DATA_START_ROW}:J`);
+      const ranges = sheetsToCheck.map(n => `'${n}'!I2:O`);
       const res = Sheets.Spreadsheets.Values.batchGet(ssId, {
         ranges: ranges,
         fields: "valueRanges(values)"
       });
       if (res && res.valueRanges) {
-        for (let i = 0; i < res.valueRanges.length; i++) {
-          const rows = res.valueRanges[i].values || [];
-          for (let r = 0; r < rows.length; r++) {
-            const val = (rows[r][0] || "").toString().trim();
-            if (val && val !== "-" && val !== "ผู้รับงาน" && val !== "กราฟิก" && val !== "ชื่อ" && val !== "undefined" && val.length > 0) {
-              staffSet[val] = true;
-            }
-          }
-        }
+        collectStaffFromValueRanges(res.valueRanges);
         apiFetched = true;
       }
     } catch (eAdv) {
@@ -1313,7 +1451,7 @@ function getInitialMetadata(force) {
       for (let c = 0; c < sheetsToCheck.length; c += chunkSize) {
         const chunk = sheetsToCheck.slice(c, c + chunkSize);
         const rangesParam = chunk
-          .map(n => `ranges=${encodeURIComponent(`'${n}'!J${CONFIG.DATA_START_ROW}:J`)}`)
+          .map(n => `ranges=${encodeURIComponent(`'${n}'!I2:O`)}`)
           .join("&");
         const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${ssId}/values:batchGet?${rangesParam}&fields=valueRanges(values)`;
         requests.push({
@@ -1328,16 +1466,7 @@ function getInitialMetadata(force) {
         const res = responses[rIdx];
         if (res.getResponseCode() === 200) {
           const data = JSON.parse(res.getContentText());
-          const valueRanges = data.valueRanges || [];
-          for (let i = 0; i < valueRanges.length; i++) {
-            const rows = valueRanges[i].values || [];
-            for (let r = 0; r < rows.length; r++) {
-              const val = (rows[r][0] || "").toString().trim();
-              if (val && val !== "-" && val !== "ผู้รับงาน" && val !== "กราฟิก" && val !== "ชื่อ" && val !== "undefined" && val.length > 0) {
-                staffSet[val] = true;
-              }
-            }
-          }
+          collectStaffFromValueRanges(data.valueRanges || []);
           apiFetched = true;
         }
       }
@@ -1354,10 +1483,11 @@ function getInitialMetadata(force) {
       if (!sheet) continue;
       const lastRow = sheet.getLastRow();
       if (lastRow >= CONFIG.DATA_START_ROW) {
-        const assignees = sheet.getRange(CONFIG.DATA_START_ROW, CONFIG.COL_ASSIGNEE, lastRow - CONFIG.DATA_START_ROW + 1, 1).getValues();
+        const colMap = getSheetColumnMap(sheet);
+        const assignees = sheet.getRange(CONFIG.DATA_START_ROW, colMap.assignee, lastRow - CONFIG.DATA_START_ROW + 1, 1).getValues();
         for (let r = 0; r < assignees.length; r++) {
           const val = assignees[r][0]?.toString().trim();
-          if (val && val !== "-" && val !== "ผู้รับงาน" && val !== "กราฟิก" && val !== "ชื่อ" && val !== "undefined" && val.length > 0) {
+          if (isValidStaffName(val)) {
             staffSet[val] = true;
           }
         }
@@ -1372,7 +1502,7 @@ function getInitialMetadata(force) {
   };
 
   try {
-    cache.put("INITIAL_METADATA_V6", JSON.stringify(result), 1800);
+    cache.put("INITIAL_METADATA_V7", JSON.stringify(result), 1800);
   } catch (e) {}
 
   return result;
@@ -1380,7 +1510,7 @@ function getInitialMetadata(force) {
 
 function getSheetNamesFast(ss) {
   const cache = CacheService.getScriptCache();
-  const cachedMeta = cache.get("INITIAL_METADATA_V6");
+  const cachedMeta = cache.get("INITIAL_METADATA_V7");
   if (cachedMeta) {
     try {
       const parsed = JSON.parse(cachedMeta);
@@ -1426,12 +1556,12 @@ function getMatchingSheetsForStaff(assignee, targetSheet) {
     };
   }
 
-  const startRow = CONFIG.DATA_START_ROW;
+  const dataOffset = Math.max(0, CONFIG.DATA_START_ROW - 2);
   let valueRanges = null;
 
   if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && Sheets.Spreadsheets.Values && typeof Sheets.Spreadsheets.Values.batchGet === "function") {
     try {
-      const ranges = sheetsToScan.map(n => `'${n}'!J${startRow}:J`);
+      const ranges = sheetsToScan.map(n => `'${n}'!I2:O`);
       const res = Sheets.Spreadsheets.Values.batchGet(ssId, {
         ranges: ranges,
         fields: "valueRanges(values)"
@@ -1448,7 +1578,7 @@ function getMatchingSheetsForStaff(assignee, targetSheet) {
       for (let c = 0; c < sheetsToScan.length; c += chunkSize) {
         const chunk = sheetsToScan.slice(c, c + chunkSize);
         const rangesParam = chunk
-          .map(n => `ranges=${encodeURIComponent(`'${n}'!J${startRow}:J`)}`)
+          .map(n => `ranges=${encodeURIComponent(`'${n}'!I2:O`)}`)
           .join("&");
         requests.push({
           url: `https://sheets.googleapis.com/v4/spreadsheets/${ssId}/values:batchGet?${rangesParam}&fields=valueRanges(values)`,
@@ -1472,12 +1602,16 @@ function getMatchingSheetsForStaff(assignee, targetSheet) {
   if (valueRanges && valueRanges.length === sheetsToScan.length) {
     for (let i = 0; i < sheetsToScan.length; i++) {
       const rows = valueRanges[i].values || [];
+      const colMap = detectSheetColumnMapFromRows(rows.slice(0, dataOffset), 9);
+      const assigneeIdx = colMap.assignee - 9;
       let found = false;
-      for (let r = 0; r < rows.length; r++) {
-        const cellVal = cleanAssigneeName(rows[r][0]);
-        if (cellVal && (cellVal === searchNameClean || cellVal.includes(searchNameClean))) {
-          found = true;
-          break;
+      if (assigneeIdx >= 0) {
+        for (let r = dataOffset; r < rows.length; r++) {
+          const cellVal = cleanAssigneeName(rows[r] && rows[r][assigneeIdx]);
+          if (cellVal && (cellVal === searchNameClean || cellVal.includes(searchNameClean))) {
+            found = true;
+            break;
+          }
         }
       }
       if (found) {
@@ -1504,14 +1638,15 @@ function getMatchingSheetsForStaff(assignee, targetSheet) {
 /**
  * กวาดข้อมูลจากบนลงล่าง และหยุดทันทีเมื่อเจอแถวว่างติดต่อกันครบ 25 แถว (CONFIG.EMPTY_ROW_STREAK_LIMIT = 25)
  */
-function trimRowsAtFirstEmptyBoundary(rawRows) {
+function trimRowsAtFirstEmptyBoundary(rawRows, colMap, colOffset) {
   if (!rawRows || rawRows.length === 0) return [];
-  const COL_OFFSET = 3; // คอลัมน์ C คือ Index 0
-  const CAT_IDX = CONFIG.COL_CATEGORY_NAME - COL_OFFSET;   // Col C (Index 0): หมวดหมู่
-  const BRIEF_IDX = CONFIG.COL_BRIEF_LINK - COL_OFFSET;    // Col D (Index 1): ใบบรีฟ
-  const NO_IDX = CONFIG.COL_NO - COL_OFFSET;               // Col E (Index 2): ลำดับงาน (No.)
-  const UPLOAD_IDX = CONFIG.COL_UPLOAD_LINK - COL_OFFSET;  // Col F (Index 3): ชื่องาน/ลิงก์อัปไฟล์
-  const ASSIGNEE_IDX = CONFIG.COL_ASSIGNEE - COL_OFFSET;   // Col J (Index 7): ผู้รับงาน
+  const map = colMap || getDefaultColumnMap();
+  const COL_OFFSET = colOffset || 3; // คอลัมน์ C คือ Index 0
+  const CAT_IDX = map.category - COL_OFFSET;
+  const BRIEF_IDX = map.brief - COL_OFFSET;
+  const NO_IDX = map.no - COL_OFFSET;
+  const UPLOAD_IDX = map.upload - COL_OFFSET;
+  const ASSIGNEE_IDX = map.assignee - COL_OFFSET;
   const MAX_EMPTY_STREAK = CONFIG.EMPTY_ROW_STREAK_LIMIT || 25;
 
   let consecutiveEmpty = 0;
@@ -1520,11 +1655,11 @@ function trimRowsAtFirstEmptyBoundary(rawRows) {
   for (let i = 0; i < rawRows.length; i++) {
     const row = rawRows[i];
     const hasData = row && (
-      (row[NO_IDX] !== undefined && row[NO_IDX].toString().trim() !== "") ||
-      (row[UPLOAD_IDX] !== undefined && row[UPLOAD_IDX].toString().trim() !== "") ||
-      (row[ASSIGNEE_IDX] !== undefined && row[ASSIGNEE_IDX].toString().trim() !== "") ||
-      (row[CAT_IDX] !== undefined && row[CAT_IDX].toString().trim() !== "") ||
-      (row[BRIEF_IDX] !== undefined && row[BRIEF_IDX].toString().trim() !== "")
+      (NO_IDX >= 0 && row[NO_IDX] !== undefined && row[NO_IDX].toString().trim() !== "") ||
+      (UPLOAD_IDX >= 0 && row[UPLOAD_IDX] !== undefined && row[UPLOAD_IDX].toString().trim() !== "") ||
+      (ASSIGNEE_IDX >= 0 && row[ASSIGNEE_IDX] !== undefined && row[ASSIGNEE_IDX].toString().trim() !== "") ||
+      (CAT_IDX >= 0 && row[CAT_IDX] !== undefined && row[CAT_IDX].toString().trim() !== "") ||
+      (BRIEF_IDX >= 0 && row[BRIEF_IDX] !== undefined && row[BRIEF_IDX].toString().trim() !== "")
     );
 
     if (hasData) {
@@ -1542,20 +1677,21 @@ function trimRowsAtFirstEmptyBoundary(rawRows) {
 }
 
 /**
- * ดึงค่าข้อความดิบแบบ Open-Range (C4:L ไม่จำกัดเพดานแถว maxRow) ของทุกชีตที่เลือกในครั้งเดียว (~0.12 วินาที)
+ * ดึงค่าข้อความดิบแบบ Open-Range (C2:P ไม่จำกัดเพดานแถว maxRow) พร้อมตรวจจับหัวตารางต่อแผ่นงานในครั้งเดียว (~0.12 วินาที)
  * และตัดจบด้วย trimRowsAtFirstEmptyBoundary เมื่อเจอแถวว่างติดกัน 25 แถว
  */
 function fetchSheetsValuesAndChecksumFast(spreadsheetId, sheetNames) {
-  const startRow = CONFIG.DATA_START_ROW;
   const checksumMap = {};
   const valuesMap = {};
+  const colMaps = {};
+  const dataOffset = Math.max(0, CONFIG.DATA_START_ROW - 2);
 
   try {
     let valueRanges = null;
 
     if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && Sheets.Spreadsheets.Values && typeof Sheets.Spreadsheets.Values.batchGet === "function") {
       try {
-        const ranges = sheetNames.map(name => `'${name}'!C${startRow}:L`);
+        const ranges = sheetNames.map(name => `'${name}'!C2:P`);
         const res = Sheets.Spreadsheets.Values.batchGet(spreadsheetId, {
           ranges: ranges,
           valueRenderOption: "FORMATTED_VALUE",
@@ -1570,7 +1706,7 @@ function fetchSheetsValuesAndChecksumFast(spreadsheetId, sheetNames) {
       const chunkSize = 20;
       if (sheetNames.length <= chunkSize) {
         const rangesParam = sheetNames
-          .map(name => `ranges=${encodeURIComponent(`'${name}'!C${startRow}:L`)}`)
+          .map(name => `ranges=${encodeURIComponent(`'${name}'!C2:P`)}`)
           .join("&");
         const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${rangesParam}&valueRenderOption=FORMATTED_VALUE&fields=valueRanges(values)`;
         const res = UrlFetchApp.fetch(apiUrl, {
@@ -1587,7 +1723,7 @@ function fetchSheetsValuesAndChecksumFast(spreadsheetId, sheetNames) {
         for (let c = 0; c < sheetNames.length; c += chunkSize) {
           const chunk = sheetNames.slice(c, c + chunkSize);
           const rangesParam = chunk
-            .map(name => `ranges=${encodeURIComponent(`'${name}'!C${startRow}:L`)}`)
+            .map(name => `ranges=${encodeURIComponent(`'${name}'!C2:P`)}`)
             .join("&");
           requests.push({
             url: `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${rangesParam}&valueRenderOption=FORMATTED_VALUE&fields=valueRanges(values)`,
@@ -1610,13 +1746,31 @@ function fetchSheetsValuesAndChecksumFast(spreadsheetId, sheetNames) {
     if (valueRanges && valueRanges.length === sheetNames.length) {
       for (let i = 0; i < sheetNames.length; i++) {
         const sName = sheetNames[i];
-        const rows = trimRowsAtFirstEmptyBoundary(valueRanges[i].values || []);
+        const allRows = valueRanges[i].values || [];
+        const headerRows = allRows.slice(0, dataOffset);
+        const colMap = detectSheetColumnMapFromRows(headerRows, 3);
+        const rawDataRows = allRows.slice(dataOffset);
+        const rows = trimRowsAtFirstEmptyBoundary(rawDataRows, colMap, 3);
         valuesMap[sName] = rows;
-        const rawVals = JSON.stringify(rows);
+        colMaps[sName] = colMap;
+
+        const maxRelCol = Math.max(
+          colMap.category,
+          colMap.brief,
+          colMap.no,
+          colMap.upload,
+          colMap.team,
+          colMap.assignee,
+          colMap.assignDate,
+          colMap.status
+        );
+        const relWidth = Math.max(1, maxRelCol - 3 + 1);
+        const relevantRows = rows.map(row => (Array.isArray(row) ? row.slice(0, relWidth) : []));
+        const rawVals = "V10|" + JSON.stringify(colMap) + "|" + JSON.stringify(relevantRows);
         const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, rawVals, Utilities.Charset.UTF_8);
         checksumMap[sName] = Utilities.base64EncodeWebSafe(digest).slice(0, 16);
       }
-      return { checksumMap: checksumMap, valuesMap: valuesMap };
+      return { checksumMap: checksumMap, valuesMap: valuesMap, colMaps: colMaps };
     }
   } catch (e) {
     Logger.log("fetchSheetsValuesAndChecksumFast error: " + e.message);
@@ -1625,16 +1779,22 @@ function fetchSheetsValuesAndChecksumFast(spreadsheetId, sheetNames) {
 }
 
 /**
- * ดึงข้อมูล Links, Smart Chips และ Notes ของคอลัมน์ D ถึง F (D4:F{maxRow} - ใบบรีฟ และ ลิงก์อัปงาน TH/INTER)
+ * ดึงข้อมูล Links, Smart Chips และ Notes ของคอลัมน์ใบบรีฟถึงลิงก์อัปงาน (เช่น D4:F{maxRow})
  */
 function fetchSheetsLinksGridDataFast(spreadsheetId, sheetRequests) {
   if (!sheetRequests || sheetRequests.length === 0) return null;
   const startRow = CONFIG.DATA_START_ROW; // แถวที่ 4
   const fields = "sheets(properties(title),data(rowData(values(formattedValue,hyperlink,note,userEnteredValue(formulaValue),textFormatRuns(format(link(uri))),chipRuns))))";
 
+  const buildReqRange = function(req) {
+    const startL = req.startColLetter || "D";
+    const endL = req.endColLetter || "F";
+    return `'${req.name}'!${startL}${startRow}:${endL}${req.maxRow}`;
+  };
+
   if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && typeof Sheets.Spreadsheets.get === "function") {
     try {
-      const ranges = sheetRequests.map(req => `'${req.name}'!D${startRow}:F${req.maxRow}`);
+      const ranges = sheetRequests.map(buildReqRange);
       const res = Sheets.Spreadsheets.get(spreadsheetId, { ranges: ranges, fields: fields });
       if (res && res.sheets) {
         return res;
@@ -1649,7 +1809,7 @@ function fetchSheetsLinksGridDataFast(spreadsheetId, sheetRequests) {
     const chunkSize = 15;
     if (sheetRequests.length <= chunkSize) {
       const rangesParam = sheetRequests
-        .map(req => `ranges=${encodeURIComponent(`'${req.name}'!D${startRow}:F${req.maxRow}`)}`)
+        .map(req => `ranges=${encodeURIComponent(buildReqRange(req))}`)
         .join("&");
       const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?${rangesParam}&fields=${encodeURI(fields)}`;
 
@@ -1669,7 +1829,7 @@ function fetchSheetsLinksGridDataFast(spreadsheetId, sheetRequests) {
       for (let c = 0; c < sheetRequests.length; c += chunkSize) {
         const chunk = sheetRequests.slice(c, c + chunkSize);
         const rangesParam = chunk
-          .map(req => `ranges=${encodeURIComponent(`'${req.name}'!D${startRow}:F${req.maxRow}`)}`)
+          .map(req => `ranges=${encodeURIComponent(buildReqRange(req))}`)
           .join("&");
         const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?${rangesParam}&fields=${encodeURI(fields)}`;
         requests.push({
@@ -1812,12 +1972,22 @@ function fastFormatPresentationUrl(rawUrl) {
 }
 
 /**
- * สร้างรายการงานของแผ่นงานจากตารางข้อความดิบ (valuesRows C4:L) ผสานกับข้อมูลลิงก์อัปงานและใบบรีฟ (colFRowData D4:F)
+ * สร้างรายการงานของแผ่นงานจากตารางข้อความดิบ (valuesRows C4:P) ผสานกับข้อมูลลิงก์อัปงานและใบบรีฟ (colFRowData D4:F)
+ * ใช้ colMap ที่ตรวจจับแบบ Dynamic ต่อแผ่นงาน
  */
-function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData) {
+function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData, colMap, gridStartCol) {
   const parsedSheetTasks = [];
   const totalRows = Math.max(valuesRows ? valuesRows.length : 0, colFRowData ? colFRowData.length : 0);
+  const map = colMap || getDefaultColumnMap();
   const COL_OFFSET = 3; // เริ่มที่คอลัมน์ C (Index 0 = C)
+  const gStart = gridStartCol || Math.min(map.brief, map.upload);
+  const dIdx = map.brief - gStart;
+  const fIdx = map.upload - gStart;
+
+  const getVal = function(row, col) {
+    const idx = col - COL_OFFSET;
+    return (idx >= 0 && row && row[idx] !== undefined) ? row[idx] : "";
+  };
 
   let currentCategory = "";
   let currentBriefTitle = "";
@@ -1828,8 +1998,8 @@ function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData) {
     const vRow = (valuesRows && valuesRows[rIdx]) ? valuesRows[rIdx] : [];
     const fVals = (colFRowData && colFRowData[rIdx] && colFRowData[rIdx].values) ? colFRowData[rIdx].values : [];
 
-    // คอลัมน์ C: หมวดหมู่งาน (Index 0 ใน vRow)
-    const categoryCell = vRow[CONFIG.COL_CATEGORY_NAME - COL_OFFSET];
+    // คอลัมน์หมวดหมู่งาน
+    const categoryCell = getVal(vRow, map.category);
     if (categoryCell && categoryCell.toString().trim() !== "") {
       const newCat = categoryCell.toString().trim();
       if (newCat !== currentCategory) {
@@ -1839,16 +2009,12 @@ function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData) {
       }
     }
 
-    // แกะข้อมูลคอลัมน์ D (ใบบรีฟ) และ F (ลิงก์อัปงาน)
-    // fVals: เมื่อดึงช่วง D:F
-    // Index 0 = Col D (ใบบรีฟ)
-    // Index 1 = Col E (ผู้รับผิดชอบ)
-    // Index 2 = Col F (ชื่องาน / อัปงาน)
-    let dVal = (fVals && fVals.length >= 1) ? fVals[0] : null;
-    let fVal = (fVals && fVals.length >= 3) ? fVals[2] : null;
+    // แกะข้อมูลคอลัมน์ใบบรีฟ และ ลิงก์อัปงาน
+    const dVal = (fVals && dIdx >= 0 && dIdx < fVals.length) ? fVals[dIdx] : null;
+    const fVal = (fVals && fIdx >= 0 && fIdx < fVals.length) ? fVals[fIdx] : null;
 
-    // คอลัมน์ D: ดึงทั้งชื่อและลิงก์จริงของใบบรีฟ (Hyperlink, Smart Chip, Text Run)
-    const rawBriefText = (vRow[CONFIG.COL_BRIEF_LINK - COL_OFFSET] || "").toString().trim();
+    // ดึงทั้งชื่อและลิงก์จริงของใบบรีฟ (Hyperlink, Smart Chip, Text Run)
+    const rawBriefText = getVal(vRow, map.brief).toString().trim();
     let rowBriefTitle = "";
     let rowBriefLink = "";
 
@@ -1871,13 +2037,13 @@ function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData) {
       currentBriefLink = rowBriefLink || "";
     }
 
-    // คอลัมน์ E, F, I, J, K, L
-    const rowAssignee = (vRow[CONFIG.COL_ASSIGNEE - COL_OFFSET] || "").toString().trim();
-    const noVal = vRow[CONFIG.COL_NO - COL_OFFSET] || "";
+    // คอลัมน์ No., ลิงก์อัปงาน, ทีม, ผู้รับงาน, วันที่จ่ายงาน, สถานะ
+    const rowAssignee = getVal(vRow, map.assignee).toString().trim();
+    const noVal = getVal(vRow, map.no) || "";
     const uploadInfo = extractApiCellInfo(fVal);
-    const rawUploadText = (vRow[CONFIG.COL_UPLOAD_LINK - COL_OFFSET] || "").toString().trim();
+    const rawUploadText = getVal(vRow, map.upload).toString().trim();
     const uploadCellText = uploadInfo.title || rawUploadText;
-    const status = (vRow[CONFIG.COL_STATUS - COL_OFFSET] || "").toString().trim();
+    const status = getVal(vRow, map.status).toString().trim();
 
     if (!rowAssignee && !noVal && !uploadCellText) continue;
 
@@ -1893,8 +2059,8 @@ function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData) {
     const isStaleSheetNote = !!(interNoteInfo.sheetName && interNoteInfo.sheetName !== sheetName.trim());
     const interFolderUrl = (hasLink && !isStaleSheetNote) ? interNoteInfo.interUrl : "";
     const isCompleted = (hasName && hasLink) ? (status.includes("เสร็จสิ้น") || uploadUrl !== "") : false;
-    const team = (vRow[CONFIG.COL_TEAM - COL_OFFSET] || "").toString().trim();
-    const assignDate = vRow[CONFIG.COL_ASSIGN_DATE - COL_OFFSET] || "";
+    const team = getVal(vRow, map.team).toString().trim();
+    const assignDate = getVal(vRow, map.assignDate) || "";
 
     parsedSheetTasks.push({
       sheetName: sheetName,
@@ -1939,20 +2105,20 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     rawTargetList = targetSheet.split(",").map(s => s.trim()).filter(Boolean);
   }
 
-  const initialCacheKeys = ["INITIAL_METADATA_V6"];
+  const initialCacheKeys = ["INITIAL_METADATA_V7"];
   for (let i = 0; i < rawTargetList.length; i++) {
     const b64 = getSafeB64Key(rawTargetList[i], 35);
     initialCacheKeys.push("SHEET_VER_" + b64);
     if (!force) {
-      initialCacheKeys.push("LAST_HASH_" + b64);
+      initialCacheKeys.push("LAST_HASH_V10_" + b64);
     }
   }
   const initialBatch = scriptCache.getAll(initialCacheKeys) || {};
 
   let allSheetNames = null;
-  if (initialBatch["INITIAL_METADATA_V6"]) {
+  if (initialBatch["INITIAL_METADATA_V7"]) {
     try {
-      const parsedMeta = JSON.parse(initialBatch["INITIAL_METADATA_V6"]);
+      const parsedMeta = JSON.parse(initialBatch["INITIAL_METADATA_V7"]);
       if (parsedMeta && Array.isArray(parsedMeta.sheetNames) && parsedMeta.sheetNames.length > 0) {
         allSheetNames = parsedMeta.sheetNames;
       }
@@ -2001,7 +2167,7 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
       for (let i = 0; i < targetSheetNames.length; i++) {
         const b64 = getSafeB64Key(targetSheetNames[i].trim(), 35);
         extraKeys.push("SHEET_VER_" + b64);
-        if (!force) extraKeys.push("LAST_HASH_" + b64);
+        if (!force) extraKeys.push("LAST_HASH_V10_" + b64);
       }
       verBatch = scriptCache.getAll(extraKeys) || {};
     }
@@ -2017,10 +2183,10 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     for (let i = 0; i < targetSheetNames.length; i++) {
       const sName = targetSheetNames[i];
       const b64Name = getSafeB64Key(sName.trim(), 35);
-      const lastHash = verBatch["LAST_HASH_" + b64Name];
+      const lastHash = verBatch["LAST_HASH_V10_" + b64Name];
       const ver = verBatch["SHEET_VER_" + b64Name] || "0";
       if (lastHash) {
-        const fKey = "FAST_TASKS_V9_" + b64Name + "_" + lastHash + "_" + ver;
+        const fKey = "FAST_TASKS_V10_" + b64Name + "_" + lastHash + "_" + ver;
         sheetToFastKey[sName] = fKey;
         fastCacheKeys.push(fKey);
       }
@@ -2042,13 +2208,15 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     sheetsNeedingChecksum = targetSheetNames.slice();
   }
 
-  // 1. กวาดข้อความดิบ C4:L เฉพาะแผ่นงานที่ยังไม่อยู่ใน Fast Cache หรือเมื่อกดปุ่มค้นหารีเฟรช (force=true)
+  // 1. กวาดข้อความดิบ C2:P เฉพาะแผ่นงานที่ยังไม่อยู่ใน Fast Cache หรือเมื่อกดปุ่มค้นหารีเฟรช (force=true)
   let liveChecksums = null;
   let liveValuesMap = null;
+  let liveColMaps = null;
   if (sheetsNeedingChecksum.length > 0) {
     const fastScan = fetchSheetsValuesAndChecksumFast(ssId, sheetsNeedingChecksum);
     liveChecksums = fastScan ? fastScan.checksumMap : null;
     liveValuesMap = fastScan ? fastScan.valuesMap : null;
+    liveColMaps = fastScan ? fastScan.colMaps : null;
   }
 
   const sheetsToFetchFromApi = [];
@@ -2064,13 +2232,13 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     const hashVal = (liveChecksums && liveChecksums[sName]) ? liveChecksums[sName] : "";
     const compositeHash = hashVal ? (hashVal + "_" + ver) : "";
     const hashSuffix = compositeHash ? ("_" + compositeHash) : "";
-    const key = "FAST_TASKS_V9_" + b64Name + hashSuffix;
+    const key = "FAST_TASKS_V10_" + b64Name + hashSuffix;
     cacheKeyMap[sName] = key;
     if (compositeHash) {
       sheetCompositeHashMap[sName] = compositeHash;
       sheetCompositeHashMap[sName.trim()] = compositeHash;
       cacheKeysToRequest.push(key);
-      hashPointerToPut["LAST_HASH_" + b64Name] = hashVal;
+      hashPointerToPut["LAST_HASH_V10_" + b64Name] = hashVal;
     }
   }
 
@@ -2079,7 +2247,7 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     const sName = targetSheetNames[i];
     if (!sheetCompositeHashMap[sName]) {
       const b64Name = getSafeB64Key(sName.trim(), 35);
-      const lastHash = verBatch["LAST_HASH_" + b64Name];
+      const lastHash = verBatch["LAST_HASH_V10_" + b64Name];
       const ver = verBatch["SHEET_VER_" + b64Name] || "0";
       if (lastHash) {
         const compHash = lastHash + "_" + ver;
@@ -2108,7 +2276,6 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
 
   // 2. ตรวจสอบจาก Cache ตาม Checksum และสร้างข้อมูลของทุกคนในชีตเก็บไว้ใน Cache เสมอ
   const cachedBatch = cacheKeysToRequest.length > 0 ? (scriptCache.getAll(cacheKeysToRequest) || {}) : {};
-  const UPLOAD_IDX = CONFIG.COL_UPLOAD_LINK - 3; // Index 3 (คอลัมน์ F)
   const directCacheToPut = Object.assign({}, hashPointerToPut);
 
   for (let i = 0; i < sheetsNeedingChecksum.length; i++) {
@@ -2126,14 +2293,16 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
 
     if (liveValuesMap && liveValuesMap[sName]) {
       const rows = liveValuesMap[sName];
+      const colMap = (liveColMaps && liveColMaps[sName]) ? liveColMaps[sName] : getDefaultColumnMap();
       let hasAnyLinksInSheet = false;
-      const BRIEF_IDX = CONFIG.COL_BRIEF_LINK - 3; // Index 1 (Col D ใบบรีฟ)
+      const BRIEF_IDX = colMap.brief - 3;
+      const UPLOAD_IDX = colMap.upload - 3;
 
       for (let r = 0; r < rows.length; r++) {
         const row = rows[r];
         if (!row) continue;
-        const briefVal = (row[BRIEF_IDX] || "").toString().trim();
-        const uploadVal = (row[UPLOAD_IDX] || "").toString().trim();
+        const briefVal = (BRIEF_IDX >= 0 && row[BRIEF_IDX] !== undefined ? row[BRIEF_IDX] : "").toString().trim();
+        const uploadVal = (UPLOAD_IDX >= 0 && row[UPLOAD_IDX] !== undefined ? row[UPLOAD_IDX] : "").toString().trim();
         if (briefVal !== "" || uploadVal !== "") {
           hasAnyLinksInSheet = true;
           break;
@@ -2141,7 +2310,7 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
       }
 
       if (!hasAnyLinksInSheet) {
-        const builtTasks = buildSheetTasksFromHybridData(sName, rows, []);
+        const builtTasks = buildSheetTasksFromHybridData(sName, rows, [], colMap, Math.min(colMap.brief, colMap.upload));
         sheetsTasksMap[sName] = builtTasks;
         if (key) {
           directCacheToPut[key] = JSON.stringify(builtTasks);
@@ -2159,14 +2328,22 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     } catch (e) {}
   }
 
-  // 3. ดึงข้อมูล Links / Smart Chips เฉพาะคอลัมน์ F (F4:F{maxRow}) ของแผ่นงานที่มีข้อมูลในคอลัมน์ F เท่านั้น
+  // 3. ดึงข้อมูล Links / Smart Chips เฉพาะคอลัมน์ใบบรีฟถึงลิงก์อัปงาน ของแผ่นงานที่มีข้อมูลเท่านั้น
   if (sheetsToFetchFromApi.length > 0) {
     const sheetRequests = sheetsToFetchFromApi.map(sName => {
       const rows = (liveValuesMap && liveValuesMap[sName]) ? liveValuesMap[sName] : null;
+      const colMap = (liveColMaps && liveColMaps[sName]) ? liveColMaps[sName] : getDefaultColumnMap();
       const actualMaxRow = rows && rows.length > 0 ? (CONFIG.DATA_START_ROW + rows.length - 1) : CONFIG.DATA_START_ROW;
+      const startCol = Math.min(colMap.brief, colMap.upload);
+      const endCol = Math.max(colMap.brief, colMap.upload);
       return {
         name: sName,
-        maxRow: Math.max(actualMaxRow, CONFIG.DATA_START_ROW)
+        maxRow: Math.max(actualMaxRow, CONFIG.DATA_START_ROW),
+        colMap: colMap,
+        startCol: startCol,
+        endCol: endCol,
+        startColLetter: colNumberToLetter(startCol),
+        endColLetter: colNumberToLetter(endCol)
       };
     });
 
@@ -2186,7 +2363,8 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
         const sName = sheetsToFetchFromApi[i];
         const vRows = (liveValuesMap && liveValuesMap[sName]) ? liveValuesMap[sName] : [];
         const fRows = gridByTitle[sName] || gridByTitle[sName.trim()] || [];
-        const parsedSheetTasks = buildSheetTasksFromHybridData(sName, vRows, fRows);
+        const colMap = sheetRequests[i].colMap;
+        const parsedSheetTasks = buildSheetTasksFromHybridData(sName, vRows, fRows, colMap, sheetRequests[i].startCol);
         sheetsTasksMap[sName] = parsedSheetTasks;
         const cKey = cacheKeyMap[sName];
         if (cKey) {
@@ -2203,7 +2381,8 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
       for (let i = 0; i < sheetsToFetchFromApi.length; i++) {
         const sName = sheetsToFetchFromApi[i];
         const vRows = liveValuesMap[sName] || [];
-        sheetsTasksMap[sName] = buildSheetTasksFromHybridData(sName, vRows, []);
+        const colMap = sheetRequests[i].colMap;
+        sheetsTasksMap[sName] = buildSheetTasksFromHybridData(sName, vRows, [], colMap, sheetRequests[i].startCol);
       }
     }
   }
@@ -2258,10 +2437,14 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
 
 /**
  * ฟังก์ชันช่วยเขียน Google Drive Smart Chip + Note ลิงก์ INTER + สถานะเสร็จสิ้น
+ * รองรับตำแหน่งคอลัมน์แบบ Dynamic ต่อแผ่นงาน (ไม่เขียนทับวันที่จ่ายงานบนฟอร์มใหม่)
  */
-function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates) {
+function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates, colMap) {
   if (!updates || updates.length === 0) return { success: false, error: "No updates" };
   const sheetId = sheet.getSheetId();
+  const activeColMap = colMap || getSheetColumnMap(sheet);
+  const uploadCol = activeColMap.upload;
+  const statusCol = activeColMap.status;
 
   const requests = [];
   for (let i = 0; i < updates.length; i++) {
@@ -2297,8 +2480,8 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates) {
           sheetId: sheetId,
           startRowIndex: rowIndex,
           endRowIndex: rowIndex + 1,
-          startColumnIndex: CONFIG.COL_UPLOAD_LINK - 1,
-          endColumnIndex: CONFIG.COL_UPLOAD_LINK
+          startColumnIndex: uploadCol - 1,
+          endColumnIndex: uploadCol
         },
         rows: [{
           values: [cellValueObj]
@@ -2313,8 +2496,8 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates) {
           sheetId: sheetId,
           startRowIndex: rowIndex,
           endRowIndex: rowIndex + 1,
-          startColumnIndex: CONFIG.COL_STATUS - 1,
-          endColumnIndex: CONFIG.COL_STATUS
+          startColumnIndex: statusCol - 1,
+          endColumnIndex: statusCol
         },
         rows: [{
           values: [{
@@ -2364,7 +2547,7 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates) {
     for (let i = 0; i < updates.length; i++) {
       const u = updates[i];
       try {
-        const cellF = sheet.getRange(u.row, CONFIG.COL_UPLOAD_LINK);
+        const cellF = sheet.getRange(u.row, uploadCol);
         if (u.thUrl) {
           const richValue = SpreadsheetApp.newRichTextValue()
             .setText(u.taskName || `งานแถวที่ ${u.row}`)
@@ -2382,7 +2565,7 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates) {
         } else if (u.clearNoteIfEmpty) {
           cellF.clearNote();
         }
-        setSafeStatusCompleted(sheet, u.row);
+        setSafeStatusCompleted(sheet, u.row, statusCol);
       } catch (eRich) {}
     }
   }
@@ -2394,8 +2577,9 @@ function writeSmartChipsBatchToSheet(spreadsheetId, sheet, updates) {
   };
 }
 
-function setSafeStatusCompleted(sheet, row) {
-  const cellL = sheet.getRange(row, CONFIG.COL_STATUS);
+function setSafeStatusCompleted(sheet, row, statusCol) {
+  const targetCol = statusCol || getSheetColumnMap(sheet).status || CONFIG.COL_STATUS;
+  const cellL = sheet.getRange(row, targetCol);
   try {
     cellL.setValue("เสร็จสิ้น ✅");
     return;
@@ -2421,8 +2605,9 @@ function convertSheetLinksToSmartChips(sheetName, specificRows) {
     return { success: true, message: "ไม่มีข้อมูลงานในแผ่นงานนี้", count: 0 };
   }
 
+  const colMap = getSheetColumnMap(sheet);
   const numRows = lastRow - CONFIG.DATA_START_ROW + 1;
-  const colFRange = sheet.getRange(CONFIG.DATA_START_ROW, CONFIG.COL_UPLOAD_LINK, numRows, 1);
+  const colFRange = sheet.getRange(CONFIG.DATA_START_ROW, colMap.upload, numRows, 1);
   const colFValues = colFRange.getValues();
   const colFNotes = colFRange.getNotes();
   const colFRichTexts = colFRange.getRichTextValues();
@@ -2469,10 +2654,10 @@ function convertSheetLinksToSmartChips(sheetName, specificRows) {
 
   let batchResult = null;
   if (updates.length > 0) {
-    batchResult = writeSmartChipsBatchToSheet(ssId, sheet, updates);
+    batchResult = writeSmartChipsBatchToSheet(ssId, sheet, updates, colMap);
     try {
       const scriptCache = CacheService.getScriptCache();
-      const b64Name = getSafeB64Key(sheet.getName(), 35);
+      const b64Name = getSafeB64Key(sheet.getName().trim(), 35);
       scriptCache.put("SHEET_VER_" + b64Name, Date.now().toString(), 21600);
     } catch (e) {}
   }
@@ -2516,6 +2701,7 @@ function createFoldersAndSyncBatch(payload) {
     const sheet = ss.getSheetByName(sName);
     if (!sheet) continue;
 
+    const colMap = getSheetColumnMap(sheet);
     const { thFolder, interFolder } = getMonthlyRootFolders(sheet);
     const dateInfo = parseDateFormats(sName);
 
@@ -2559,7 +2745,7 @@ function createFoldersAndSyncBatch(payload) {
     let colFRange = null, colFValues = [], colFNotes = [], colFRichTexts = null;
     if (maxTaskRow >= CONFIG.DATA_START_ROW) {
       const numRows = maxTaskRow - CONFIG.DATA_START_ROW + 1;
-      colFRange = sheet.getRange(CONFIG.DATA_START_ROW, CONFIG.COL_UPLOAD_LINK, numRows, 1);
+      colFRange = sheet.getRange(CONFIG.DATA_START_ROW, colMap.upload, numRows, 1);
       colFValues = colFRange.getValues();
       colFNotes = colFRange.getNotes();
     }
@@ -2762,9 +2948,9 @@ function createFoldersAndSyncBatch(payload) {
       });
     }
 
-    lastBatchResult = writeSmartChipsBatchToSheet(ssId, sheet, sheetUpdates);
+    lastBatchResult = writeSmartChipsBatchToSheet(ssId, sheet, sheetUpdates, colMap);
 
-    const b64Name = getSafeB64Key(sName, 35);
+    const b64Name = getSafeB64Key(sName.trim(), 35);
     verToPut["SHEET_VER_" + b64Name] = nowVerStr;
   }
 
@@ -2860,8 +3046,15 @@ function repairMissingThLinks(sheetName) {
     monthKeywords: [dateInfo.thMonth, dateInfo.padMonth]
   });
 
+  const colMap = getSheetColumnMap(sheet);
+  const minCol = Math.min(colMap.category, colMap.no, colMap.upload);
+  const maxCol = Math.max(colMap.category, colMap.no, colMap.upload);
+  const catIdx = colMap.category - minCol;
+  const noIdx = colMap.no - minCol;
+  const uploadIdx = colMap.upload - minCol;
+
   const numRows = lastRow - CONFIG.DATA_START_ROW + 1;
-  const batchRange = sheet.getRange(CONFIG.DATA_START_ROW, 3, numRows, 4);
+  const batchRange = sheet.getRange(CONFIG.DATA_START_ROW, minCol, numRows, maxCol - minCol + 1);
   const batchValues = batchRange.getValues();
   const batchNotes = batchRange.getNotes();
   const batchRichTexts = batchRange.getRichTextValues();
@@ -2873,16 +3066,16 @@ function repairMissingThLinks(sheetName) {
   let currentCategory = "";
   for (let r = CONFIG.DATA_START_ROW; r <= lastRow; r++) {
     const idx = r - CONFIG.DATA_START_ROW;
-    const catVal = batchValues[idx][0];
+    const catVal = batchValues[idx][catIdx];
     if (catVal && catVal.toString().trim() !== "") {
       currentCategory = catVal.toString().trim();
     }
 
-    const noVal = batchValues[idx][2] || "";
-    const text = (batchValues[idx][3] || "").toString().trim();
-    const note = batchNotes[idx][3] || "";
-    const rich = batchRichTexts[idx][3];
-    const formula = batchFormulas[idx][3];
+    const noVal = batchValues[idx][noIdx] || "";
+    const text = (batchValues[idx][uploadIdx] || "").toString().trim();
+    const note = batchNotes[idx][uploadIdx] || "";
+    const rich = batchRichTexts[idx][uploadIdx];
+    const formula = batchFormulas[idx][uploadIdx];
     const hasLink = (rich && rich.getLinkUrl()) || (formula && formula.includes("HYPERLINK"));
 
     if (text && (!hasLink || !rich?.getLinkUrl())) {
@@ -2912,10 +3105,10 @@ function repairMissingThLinks(sheetName) {
   }
 
   if (updates.length > 0) {
-    writeSmartChipsBatchToSheet(ss.getId(), sheet, updates);
+    writeSmartChipsBatchToSheet(ss.getId(), sheet, updates, colMap);
     try {
       const scriptCache = CacheService.getScriptCache();
-      const b64Name = getSafeB64Key(sheet.getName(), 35);
+      const b64Name = getSafeB64Key(sheet.getName().trim(), 35);
       scriptCache.put("SHEET_VER_" + b64Name, Date.now().toString(), 21600);
     } catch (e) {}
   }
