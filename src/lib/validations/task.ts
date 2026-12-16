@@ -36,8 +36,26 @@ export const updateProductsBatchRequestSchema = z.object({
   tasks: z.array(updateProductItemSchema).min(1, "กรุณาระบุรายการอย่างน้อย 1 แถว"),
 });
 
+export const uploadSessionFileSchema = z.object({
+  clientId: z.string().min(1, "กรุณาระบุ clientId"),
+  folderId: z.string().min(1, "กรุณาระบุ folderId ปลายทาง"),
+  fileName: z.string().min(1, "กรุณาระบุชื่อไฟล์").max(255, "ชื่อไฟล์ยาวเกินไป"),
+  mimeType: z.string().default("application/octet-stream"),
+  fileSize: z.number().int().min(0, "ขนาดไฟล์ต้องไม่ติดลบ"),
+});
+
+export const createUploadSessionsRequestSchema = z.object({
+  files: z
+    .array(uploadSessionFileSchema)
+    .min(1, "กรุณาระบุไฟล์อย่างน้อย 1 รายการ")
+    .max(100, "ส่งคำขอสร้าง Upload Session ได้สูงสุด 100 ไฟล์ต่อครั้ง"),
+  origin: z.string().url().optional(),
+});
+
 export type GetTasksQuery = z.infer<typeof getTasksQuerySchema>;
 export type BatchTaskItem = z.infer<typeof batchTaskItemSchema>;
 export type SyncFolderBatchRequest = z.infer<typeof syncFolderBatchRequestSchema>;
 export type UpdateProductItem = z.infer<typeof updateProductItemSchema>;
 export type UpdateProductsBatchRequest = z.infer<typeof updateProductsBatchRequestSchema>;
+export type UploadSessionFileItem = z.infer<typeof uploadSessionFileSchema>;
+export type CreateUploadSessionsRequest = z.infer<typeof createUploadSessionsRequestSchema>;

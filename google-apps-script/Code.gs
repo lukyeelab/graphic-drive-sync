@@ -3411,8 +3411,10 @@ function createFoldersAndSyncBatch(payload) {
       }
 
       const thUrl = thTaskFolder ? thTaskFolder.getUrl() : "";
+      const thFolderId = thTaskFolder ? thTaskFolder.getId() : "";
 
       let interUrl = "";
+      let interFolderId = "";
       if (interCatFolder) {
         const interTaskName = `${task.no || 1} (${dateInfo.interDateSuffix})`.trim();
         const interTaskNameClean = normalizeStringFuzzy(interTaskName);
@@ -3467,6 +3469,7 @@ function createFoldersAndSyncBatch(payload) {
           }
         }
         interUrl = interTaskFolder ? interTaskFolder.getUrl() : "";
+        interFolderId = interTaskFolder ? interTaskFolder.getId() : "";
       }
 
       const shouldUpdateProduct = task.updateProduct === true && !!(colMap.products && colMap.products > 0);
@@ -3488,7 +3491,9 @@ function createFoldersAndSyncBatch(payload) {
         row: row,
         taskName: finalTaskName,
         thFolderUrl: thUrl,
+        thFolderId: thFolderId,
         interFolderUrl: interUrl,
+        interFolderId: interFolderId,
         status: "เสร็จสิ้น",
       };
       if (shouldUpdateProduct) {
@@ -3781,6 +3786,166 @@ function precreateFoldersBatch(payload) {
   };
 }
 
+/**
+ * อ่านค่า Header แบบไม่สนตัวพิมพ์เล็ก-ใหญ่ (รองรับทั้ง getAllHeaders และ getHeaders)
+ */
+function getHeaderCaseInsensitive(headersObj, targetName) {
+  if (!headersObj || !targetName) return "";
+  const lowerTarget = targetName.toLowerCase();
+  const keys = Object.keys(headersObj);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === lowerTarget) {
+      const val = headersObj[keys[i]];
+      return Array.isArray(val) ? String(val[0] || "") : String(val || "");
+    }
+  }
+  return "";
+}
+
+/**
+ * แปลข้อความ Error จาก Google Drive API เป็นภาษาไทยที่เข้าใจง่าย
+ */
+function translateDriveUploadSessionError(statusCode, bodyText) {
+  let rawMessage = "";
+  let reason = "";
+  try {
+    const parsed = JSON.parse(bodyText || "{}");
+    if (parsed && parsed.error) {
+      rawMessage = parsed.error.message || "";
+      if (Array.isArray(parsed.error.errors) && parsed.error.errors.length > 0) {
+        reason = parsed.error.errors[0].reason || "";
+      }
+    }
+  } catch (e) {}
+
+  const combined = `${reason} ${rawMessage} ${bodyText || ""}`.toLowerCase();
+  if (combined.includes("storagequotaexceeded") || combined.includes("quota")) {
+    return "พื้นที่ Google Drive ของบัญชีที่ Deploy Apps Script เต็มแล้ว";
+  }
+  if (statusCode === 403 || statusCode === 404 || combined.includes("notfound") || combined.includes("insufficient")) {
+    return "ไม่มีสิทธิ์เข้าถึงหรือหาโฟลเดอร์ปลายทางไม่พบ";
+  }
+  if (statusCode === 401) {
+    return "สิทธิ์ OAuth ของ Apps Script หมดอายุหรือไม่ครบ (กรุณาเปิดสิทธิ์ Drive ใหม่ใน Apps Script)";
+  }
+  if (rawMessage) {
+    return `Google Drive แจ้งข้อผิดพลาด (${statusCode}): ${rawMessage}`;
+  }
+  return `ไม่สามารถสร้าง Upload Session ได้ (HTTP ${statusCode})`;
+}
+
+/**
+ * สร้าง Google Drive Resumable Upload Session URL แบบขนาน (UrlFetchApp.fetchAll)
+ * เพื่อให้ Browser อัปโหลดไฟล์ขนาดใหญ่ (.psd/.psb/วิดีโอ) ตรงเข้า Google Drive โดยไม่ผ่าน Vercel
+ */
+function createUploadSessionsBatch(payload) {
+  const files = Array.isArray(payload && payload.files) ? payload.files : [];
+  if (files.length === 0) {
+    return {
+      success: false,
+      error: "ไม่มีรายการไฟล์สำหรับสร้าง Upload Session",
+      message: "ไม่มีรายการไฟล์สำหรับสร้าง Upload Session",
+    };
+  }
+
+  const origin = payload && typeof payload.origin === "string" ? payload.origin.trim() : "";
+  const token = getFastOAuthToken();
+  const uploadEndpoint = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true";
+
+  const results = new Array(files.length);
+  const fetchRequests = [];
+  const fetchIndices = [];
+
+  for (let i = 0; i < files.length; i++) {
+    const item = files[i] || {};
+    const clientId = String(item.clientId || `file_${i}`);
+    const folderId = extractFolderId(String(item.folderId || item.folderUrl || ""));
+    const fileName = String(item.fileName || "").trim();
+    const mimeType = String(item.mimeType || "application/octet-stream").trim() || "application/octet-stream";
+    const fileSize = Math.max(0, parseInt(item.fileSize, 10) || 0);
+
+    if (!folderId) {
+      results[i] = {
+        clientId: clientId,
+        success: false,
+        sessionUri: "",
+        corsOriginEchoed: "",
+        error: "ไม่พบ Folder ID ปลายทางที่ถูกต้อง",
+      };
+      continue;
+    }
+
+    if (!fileName) {
+      results[i] = {
+        clientId: clientId,
+        success: false,
+        sessionUri: "",
+        corsOriginEchoed: "",
+        error: "ชื่อไฟล์ว่างเปล่า",
+      };
+      continue;
+    }
+
+    const reqHeaders = {
+      Authorization: "Bearer " + token,
+      "X-Upload-Content-Type": mimeType,
+      "X-Upload-Content-Length": String(fileSize),
+    };
+    if (origin) {
+      reqHeaders["Origin"] = origin;
+    }
+
+    fetchRequests.push({
+      url: uploadEndpoint,
+      method: "post",
+      contentType: "application/json; charset=UTF-8",
+      headers: reqHeaders,
+      payload: JSON.stringify({
+        name: fileName,
+        parents: [folderId],
+      }),
+      muteHttpExceptions: true,
+    });
+    fetchIndices.push({ index: i, clientId: clientId });
+  }
+
+  if (fetchRequests.length > 0) {
+    const responses = UrlFetchApp.fetchAll(fetchRequests);
+    for (let r = 0; r < responses.length; r++) {
+      const meta = fetchIndices[r];
+      const res = responses[r];
+      const statusCode = res.getResponseCode();
+      const resHeaders = res.getAllHeaders ? res.getAllHeaders() : res.getHeaders();
+      const sessionUri = getHeaderCaseInsensitive(resHeaders, "location");
+      const corsOriginEchoed = getHeaderCaseInsensitive(resHeaders, "access-control-allow-origin");
+
+      if (statusCode >= 200 && statusCode < 300 && sessionUri) {
+        results[meta.index] = {
+          clientId: meta.clientId,
+          success: true,
+          sessionUri: sessionUri,
+          corsOriginEchoed: corsOriginEchoed,
+          error: "",
+        };
+      } else {
+        const bodyText = res.getContentText ? res.getContentText() : "";
+        results[meta.index] = {
+          clientId: meta.clientId,
+          success: false,
+          sessionUri: "",
+          corsOriginEchoed: corsOriginEchoed,
+          error: translateDriveUploadSessionError(statusCode, bodyText),
+        };
+      }
+    }
+  }
+
+  return {
+    success: true,
+    sessions: results,
+  };
+}
+
 function doPost(e) {
   try {
     const postData = JSON.parse(e.postData.contents);
@@ -3789,6 +3954,8 @@ function doPost(e) {
     let data;
     if (action === "createFolders") {
       data = createFoldersAndSyncBatch(postData);
+    } else if (action === "createUploadSessions") {
+      data = createUploadSessionsBatch(postData);
     } else if (action === "updateProducts") {
       data = updateProductsBatch(postData);
     } else if (action === "precreateFoldersBatch") {

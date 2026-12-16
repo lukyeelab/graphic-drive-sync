@@ -28,6 +28,7 @@ import {
   Loader2,
   X,
   Save,
+  Upload,
 } from "lucide-react";
 import {
   getSheetsFromIndexedDB,
@@ -45,6 +46,28 @@ import {
   ProductCatalogRecord,
 } from "@/lib/indexedDbCache";
 import { ProductCombobox, ProductSaveStatus } from "@/components/ProductCombobox";
+import { TaskUploadQueueBadge } from "@/components/TaskUploadQueueBadge";
+import {
+  FolderMatchModal,
+  FolderMatchTaskOption,
+} from "@/components/FolderMatchModal";
+import {
+  classifyTopLevelEntries,
+  createSharedPsdClonesForQueue,
+  DroppedFolderResult,
+  extractDriveFolderId,
+  extractDroppedEntriesSync,
+  matchFoldersToDateTasks,
+  PendingChoiceFolder,
+  QueuedUploadFile,
+  readDroppedFoldersFromEntries,
+  TaskUploadQueue,
+} from "@/lib/folderUpload";
+import {
+  DriveUploadError,
+  runWithConcurrency,
+  uploadFileToDriveSession,
+} from "@/lib/driveResumableUpload";
 
 interface Task {
   sheetName: string;
@@ -539,22 +562,94 @@ export default function HomePage() {
   const [precreateSuccess, setPrecreateSuccess] = useState<boolean>(false);
   const precreateAbortControllerRef = useRef<AbortController | null>(null);
 
-  // ดักจับปุ่ม Esc เพื่อกดยกเลิกขณะกำลังสร้างโฟลเดอร์ทันที
+  // ระบบลากโฟลเดอร์ลงตาราง + คิวอัปโหลดไฟล์ขึ้น Google Drive (TH & INTER)
+  const [uploadQueueMap, setUploadQueueMap] = useState<Record<string, TaskUploadQueue>>({});
+  const uploadQueueMapRef = useRef<Record<string, TaskUploadQueue>>({});
+  const [dragOverTaskKey, setDragOverTaskKey] = useState<string | null>(null);
+  const [dragOverDateSheet, setDragOverDateSheet] = useState<string | null>(null);
+  const [isUploadingFiles, setIsUploadingFiles] = useState<boolean>(false);
+  const [uploadBannerProgress, setUploadBannerProgress] = useState<{
+    completed: number;
+    total: number;
+    currentFileName?: string;
+    percent: number;
+  } | null>(null);
+  const [folderMatchDialog, setFolderMatchDialog] = useState<{
+    dateSheet: string;
+    dateTasks: FolderMatchTaskOption[];
+    autoMatchedCount: number;
+    pendingMatches: PendingChoiceFolder[];
+    alreadyAssignedKeys: Set<string>;
+  } | null>(null);
+  const [dropFeedbackToast, setDropFeedbackToast] = useState<{
+    type: "info" | "warning" | "error";
+    message: string;
+  } | null>(null);
+  const dropToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const uploadAbortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    uploadQueueMapRef.current = uploadQueueMap;
+  }, [uploadQueueMap]);
+
+  // ป้องกันเบราว์เซอร์เปิดไฟล์เมื่อวางพลาดนอกโซน Drop
+  useEffect(() => {
+    const preventWindowFileDrop = (e: DragEvent) => {
+      if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files")) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("dragover", preventWindowFileDrop);
+    window.addEventListener("drop", preventWindowFileDrop);
+    return () => {
+      window.removeEventListener("dragover", preventWindowFileDrop);
+      window.removeEventListener("drop", preventWindowFileDrop);
+    };
+  }, []);
+
+  // เตือนก่อนปิดแท็บขณะกำลังอัปโหลดไฟล์ขนาดใหญ่
+  useEffect(() => {
+    if (!isUploadingFiles) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [isUploadingFiles]);
+
+  // ดักจับปุ่ม Esc เพื่อกดยกเลิกขณะกำลังสร้างโฟลเดอร์ / อัปโหลดไฟล์ หรือปิด Modal จับคู่โฟลเดอร์
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && isSyncing) {
+      if (e.key !== "Escape") return;
+      if (isSyncing) {
         handleCancelSync();
+      } else if (isUploadingFiles) {
+        if (uploadAbortControllerRef.current) {
+          uploadAbortControllerRef.current.abort();
+          uploadAbortControllerRef.current = null;
+        }
+        setIsUploadingFiles(false);
+        setUploadBannerProgress(null);
+      } else if (folderMatchDialog) {
+        setFolderMatchDialog(null);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isSyncing]);
+  }, [isSyncing, isUploadingFiles, folderMatchDialog]);
 
   useEffect(() => {
     const savedTimers = savedBadgeTimersRef.current;
     return () => {
       if (syncAbortControllerRef.current) {
         syncAbortControllerRef.current.abort();
+      }
+      if (uploadAbortControllerRef.current) {
+        uploadAbortControllerRef.current.abort();
+      }
+      if (dropToastTimerRef.current) {
+        clearTimeout(dropToastTimerRef.current);
       }
       Object.values(savedTimers).forEach((timerId) => clearTimeout(timerId));
     };
@@ -1815,7 +1910,725 @@ export default function HomePage() {
     }
   };
 
-  // ดำเนินการสร้างโฟลเดอร์ทันที (ไม่มีการนับถอยหลัง)
+  const showDropToast = (type: "info" | "warning" | "error", message: string) => {
+    setDropFeedbackToast({ type, message });
+    if (dropToastTimerRef.current) {
+      clearTimeout(dropToastTimerRef.current);
+    }
+    dropToastTimerRef.current = setTimeout(() => {
+      setDropFeedbackToast(null);
+    }, 4500);
+  };
+
+  const hasBothFolderLinks = (task: Task): boolean => {
+    const key = getTaskKey(task.sheetName, task.row);
+    const linkInfo = folderLinksMap[key];
+    const thUrl = (linkInfo?.thUrl !== undefined ? linkInfo.thUrl : task.uploadUrl || "").trim();
+    const interUrl = (
+      linkInfo?.interUrl !== undefined ? linkInfo.interUrl : task.interFolderUrl || ""
+    ).trim();
+    return Boolean(thUrl && interUrl);
+  };
+
+  const applyFolderToTask = (task: Task, folder: DroppedFolderResult) => {
+    const key = getTaskKey(task.sheetName, task.row);
+    const hasBoth = hasBothFolderLinks(task);
+
+    if (!hasBoth) {
+      setTaskNamesMap((prev) => ({
+        ...prev,
+        [key]: folder.folderName,
+      }));
+      setSelectedTaskKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+      setUploadQueueMap((prev) => ({
+        ...prev,
+        [key]: {
+          folderName: folder.folderName,
+          items: folder.items,
+          skipped: folder.skipped,
+          hasExistingBothLinksWarning: false,
+          confirmedUploadToExisting: false,
+          isExpanded: false,
+        },
+      }));
+    } else {
+      setUploadQueueMap((prev) => ({
+        ...prev,
+        [key]: {
+          folderName: folder.folderName,
+          items: folder.items,
+          skipped: folder.skipped,
+          hasExistingBothLinksWarning: true,
+          confirmedUploadToExisting: false,
+          isExpanded: true,
+        },
+      }));
+    }
+  };
+
+  const applyLooseFilesToTask = (task: Task, looseFiles: File[]) => {
+    const key = getTaskKey(task.sheetName, task.row);
+    const { items, skipped } = classifyTopLevelEntries(looseFiles, []);
+    if (items.length === 0 && skipped.length === 0) return;
+
+    const hasBoth = hasBothFolderLinks(task);
+    if (!hasBoth) {
+      setSelectedTaskKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+    }
+
+    setUploadQueueMap((prev) => {
+      const existing = prev[key];
+      const mergedItems = existing ? [...existing.items, ...items] : items;
+      const mergedSkipped = existing ? [...existing.skipped, ...skipped] : skipped;
+      return {
+        ...prev,
+        [key]: {
+          folderName: existing?.folderName || (taskNamesMap[key] || task.taskName || "ไฟล์ที่วาง"),
+          items: mergedItems,
+          skipped: mergedSkipped,
+          hasExistingBothLinksWarning: hasBoth,
+          confirmedUploadToExisting: existing?.confirmedUploadToExisting || false,
+          isExpanded: true,
+        },
+      };
+    });
+  };
+
+  const handleToggleQueueExpand = (key: string) => {
+    setUploadQueueMap((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      return { ...prev, [key]: { ...cur, isExpanded: !cur.isExpanded } };
+    });
+  };
+
+  const handleClearTaskQueue = (key: string) => {
+    setUploadQueueMap((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const handleToggleQueueFileEnabled = (key: string, fileId: string) => {
+    setUploadQueueMap((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [key]: {
+          ...cur,
+          items: cur.items.map((item) =>
+            item.id === fileId ? { ...item, enabled: !item.enabled } : item
+          ),
+        },
+      };
+    });
+  };
+
+  const handleToggleQueueFileTarget = (key: string, fileId: string) => {
+    setUploadQueueMap((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [key]: {
+          ...cur,
+          items: cur.items.map((item) =>
+            item.id === fileId
+              ? { ...item, target: item.target === "TH" ? "INTER" : "TH" }
+              : item
+          ),
+        },
+      };
+    });
+  };
+
+  const handleAddSharedPsdClones = (key: string) => {
+    setUploadQueueMap((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      const clones = createSharedPsdClonesForQueue(cur.items);
+      if (clones.length === 0) return prev;
+      return {
+        ...prev,
+        [key]: {
+          ...cur,
+          items: [...cur.items, ...clones],
+        },
+      };
+    });
+  };
+
+  const handleConfirmUploadToExisting = (key: string) => {
+    setUploadQueueMap((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [key]: {
+          ...cur,
+          confirmedUploadToExisting: true,
+        },
+      };
+    });
+  };
+
+  const handleCancelUpload = () => {
+    if (uploadAbortControllerRef.current) {
+      uploadAbortControllerRef.current.abort();
+      uploadAbortControllerRef.current = null;
+    }
+    setIsUploadingFiles(false);
+    setUploadBannerProgress(null);
+  };
+
+  const handleDateHeaderDragOver = (
+    e: React.DragEvent<HTMLDivElement>,
+    dateSheet: string
+  ) => {
+    if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes("Files")) {
+      return;
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (dragOverDateSheet !== dateSheet) {
+      setDragOverDateSheet(dateSheet);
+    }
+  };
+
+  const handleDateHeaderDragLeave = (
+    e: React.DragEvent<HTMLDivElement>,
+    dateSheet: string
+  ) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+    if (dragOverDateSheet === dateSheet) {
+      setDragOverDateSheet(null);
+    }
+  };
+
+  const handleDateHeaderDrop = async (
+    e: React.DragEvent<HTMLDivElement>,
+    dateSheet: string,
+    dateTasks: Task[]
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverDateSheet(null);
+    setDragOverTaskKey(null);
+
+    // MUST extract entries synchronously before any await
+    const entries = extractDroppedEntriesSync(e.dataTransfer);
+    if (entries.length === 0) return;
+
+    const { folders } = await readDroppedFoldersFromEntries(entries);
+    if (folders.length === 0) {
+      showDropToast(
+        "warning",
+        "กรุณาลากโฟลเดอร์งาน (ไม่ใช่ไฟล์เดี่ยว) มาวางที่หัววันที่ หรือลากไฟล์ไปวางบนแถวงานโดยตรง"
+      );
+      return;
+    }
+
+    const matchResult = matchFoldersToDateTasks(
+      folders,
+      dateTasks,
+      hasBothFolderLinks,
+      getTaskKey
+    );
+
+    const assignedKeys = new Set<string>();
+    matchResult.autoMatched.forEach(({ folder, task, taskKey }) => {
+      assignedKeys.add(taskKey);
+      applyFolderToTask(task, folder);
+    });
+
+    if (matchResult.needsChoice.length > 0) {
+      const options: FolderMatchTaskOption[] = dateTasks.map((t) => {
+        const k = getTaskKey(t.sheetName, t.row);
+        return {
+          key: k,
+          sheetName: t.sheetName,
+          row: t.row,
+          category: t.category,
+          no: t.no,
+          taskName: (taskNamesMap[k] || t.taskName || "").trim(),
+          product: (productNamesMap[k] ?? t.product ?? "").trim(),
+          hasBothLinks: hasBothFolderLinks(t),
+        };
+      });
+      setFolderMatchDialog({
+        dateSheet,
+        dateTasks: options,
+        autoMatchedCount: matchResult.autoMatched.length,
+        pendingMatches: matchResult.needsChoice,
+        alreadyAssignedKeys: assignedKeys,
+      });
+    } else if (matchResult.autoMatched.length > 0) {
+      const totalQueued = matchResult.autoMatched.reduce(
+        (sum, m) => sum + m.folder.items.length,
+        0
+      );
+      showDropToast(
+        "info",
+        `จับคู่โฟลเดอร์อัตโนมัติ ${matchResult.autoMatched.length} งาน (${totalQueued} ไฟล์) เรียบร้อยแล้ว`
+      );
+    }
+  };
+
+  const handleRowDragOver = (e: React.DragEvent<HTMLTableRowElement>, key: string) => {
+    if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes("Files")) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    if (dragOverTaskKey !== key) {
+      setDragOverTaskKey(key);
+    }
+  };
+
+  const handleRowDragLeave = (e: React.DragEvent<HTMLTableRowElement>, key: string) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+    if (dragOverTaskKey === key) {
+      setDragOverTaskKey(null);
+    }
+  };
+
+  const handleRowDrop = async (
+    e: React.DragEvent<HTMLTableRowElement>,
+    task: Task,
+    dateTasks: Task[]
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverTaskKey(null);
+    setDragOverDateSheet(null);
+
+    // MUST extract entries synchronously before any await
+    const entries = extractDroppedEntriesSync(e.dataTransfer);
+    if (entries.length === 0) return;
+
+    const { folders, looseFiles } = await readDroppedFoldersFromEntries(entries);
+
+    if (folders.length === 1) {
+      const folder = folders[0];
+      applyFolderToTask(task, folder);
+      const thCount = folder.items.filter((i) => i.target === "TH").length;
+      const interCount = folder.items.filter((i) => i.target === "INTER").length;
+      showDropToast(
+        hasBothFolderLinks(task) ? "warning" : "info",
+        hasBothFolderLinks(task)
+          ? `แถว #${task.row} มีลิงก์ TH & INTER แล้ว — กดยืนยันหากต้องการอัปโหลดเพิ่มเข้าโฟลเดอร์เดิม`
+          : `ผูกโฟลเดอร์ "${folder.folderName}" กับแถว #${task.row} แล้ว (TH ${thCount} · INTER ${interCount})`
+      );
+      return;
+    }
+
+    if (folders.length > 1) {
+      // Dropped multiple folders on a single row: run smart date-level NO. matching for convenience
+      const matchResult = matchFoldersToDateTasks(
+        folders,
+        dateTasks,
+        hasBothFolderLinks,
+        getTaskKey
+      );
+      const assignedKeys = new Set<string>();
+      matchResult.autoMatched.forEach(({ folder, task: matchedTask, taskKey }) => {
+        assignedKeys.add(taskKey);
+        applyFolderToTask(matchedTask, folder);
+      });
+
+      if (matchResult.needsChoice.length > 0) {
+        const options: FolderMatchTaskOption[] = dateTasks.map((t) => {
+          const k = getTaskKey(t.sheetName, t.row);
+          return {
+            key: k,
+            sheetName: t.sheetName,
+            row: t.row,
+            category: t.category,
+            no: t.no,
+            taskName: (taskNamesMap[k] || t.taskName || "").trim(),
+            product: (productNamesMap[k] ?? t.product ?? "").trim(),
+            hasBothLinks: hasBothFolderLinks(t),
+          };
+        });
+        setFolderMatchDialog({
+          dateSheet: task.sheetName,
+          dateTasks: options,
+          autoMatchedCount: matchResult.autoMatched.length,
+          pendingMatches: matchResult.needsChoice,
+          alreadyAssignedKeys: assignedKeys,
+        });
+      } else {
+        showDropToast(
+          "info",
+          `จับคู่โฟลเดอร์อัตโนมัติ ${matchResult.autoMatched.length} งานเรียบร้อยแล้ว`
+        );
+      }
+      return;
+    }
+
+    if (looseFiles.length > 0) {
+      applyLooseFilesToTask(task, looseFiles);
+      showDropToast("info", `เพิ่มไฟล์ ${looseFiles.length} รายการเข้าคิวแถว #${task.row} แล้ว`);
+    }
+  };
+
+  const uploadFilesForTargets = async (
+    targets: Array<{
+      taskKey: string;
+      thFolderId: string;
+      interFolderId: string;
+      onlyFailed?: boolean;
+    }>
+  ): Promise<{
+    succeeded: number;
+    failed: number;
+    total: number;
+    aborted: boolean;
+    corsSuspected: boolean;
+  }> => {
+    interface UploadJob {
+      taskKey: string;
+      item: QueuedUploadFile;
+      folderId: string;
+    }
+
+    const jobs: UploadJob[] = [];
+    const missingFolderFailures: Array<{ taskKey: string; fileId: string; error: string }> = [];
+
+    for (const target of targets) {
+      const queue = uploadQueueMapRef.current[target.taskKey];
+      if (!queue) continue;
+      if (queue.hasExistingBothLinksWarning && !queue.confirmedUploadToExisting) {
+        continue;
+      }
+
+      for (const item of queue.items) {
+        if (!item.enabled) continue;
+        const shouldInclude = target.onlyFailed
+          ? item.status === "error"
+          : item.status === "pending" || item.status === "error";
+        if (!shouldInclude) continue;
+
+        const folderId = item.target === "INTER" ? target.interFolderId : target.thFolderId;
+        if (!folderId) {
+          missingFolderFailures.push({
+            taskKey: target.taskKey,
+            fileId: item.id,
+            error:
+              item.target === "INTER"
+                ? "ไม่พบลิงก์โฟลเดอร์ INTER สำหรับงานนี้"
+                : "ไม่พบลิงก์โฟลเดอร์ TH สำหรับงานนี้",
+          });
+          continue;
+        }
+        jobs.push({ taskKey: target.taskKey, item, folderId });
+      }
+    }
+
+    if (missingFolderFailures.length > 0) {
+      setUploadQueueMap((prev) => {
+        const next = { ...prev };
+        missingFolderFailures.forEach(({ taskKey, fileId, error }) => {
+          const cur = next[taskKey];
+          if (!cur) return;
+          next[taskKey] = {
+            ...cur,
+            isExpanded: true,
+            items: cur.items.map((it) =>
+              it.id === fileId ? { ...it, status: "error", error } : it
+            ),
+          };
+        });
+        return next;
+      });
+    }
+
+    if (jobs.length === 0) {
+      return {
+        succeeded: 0,
+        failed: missingFolderFailures.length,
+        total: missingFolderFailures.length,
+        aborted: false,
+        corsSuspected: false,
+      };
+    }
+
+    const controller = new AbortController();
+    uploadAbortControllerRef.current = controller;
+    setIsUploadingFiles(true);
+
+    const totalFiles = jobs.length;
+    const totalBytesAll = jobs.reduce((sum, j) => sum + j.item.size, 0);
+    const bytesByFileId = new Map<string, number>();
+    jobs.forEach((j) => bytesByFileId.set(j.item.id, 0));
+
+    let completedCount = 0;
+    let succeededCount = 0;
+    let failedCount = missingFolderFailures.length;
+    let aborted = false;
+    let corsSuspected = false;
+
+    const updateFileState = (
+      taskKey: string,
+      fileId: string,
+      patch: Partial<QueuedUploadFile>
+    ) => {
+      setUploadQueueMap((prev) => {
+        const cur = prev[taskKey];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [taskKey]: {
+            ...cur,
+            items: cur.items.map((it) => (it.id === fileId ? { ...it, ...patch } : it)),
+          },
+        };
+      });
+    };
+
+    const refreshBannerProgress = (currentFileName?: string) => {
+      let sumUploaded = 0;
+      bytesByFileId.forEach((v) => {
+        sumUploaded += v;
+      });
+      const percent =
+        totalBytesAll > 0
+          ? Math.min(100, Math.round((sumUploaded / totalBytesAll) * 100))
+          : Math.round((completedCount / totalFiles) * 100);
+      setUploadBannerProgress({
+        completed: completedCount,
+        total: totalFiles,
+        currentFileName,
+        percent,
+      });
+    };
+
+    refreshBannerProgress(jobs[0]?.item.uploadName);
+
+    try {
+      // Step 1: Request Drive Resumable Upload Session URLs in batches of up to 50 files
+      const SESSION_BATCH_SIZE = 50;
+      const sessionMap = new Map<
+        string,
+        { success: boolean; sessionUri?: string; corsOriginEchoed?: string; error?: string }
+      >();
+
+      for (let i = 0; i < jobs.length; i += SESSION_BATCH_SIZE) {
+        if (controller.signal.aborted) {
+          aborted = true;
+          break;
+        }
+        const slice = jobs.slice(i, i + SESSION_BATCH_SIZE);
+        const sessionRes = await fetch("/api/upload-sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            origin: typeof window !== "undefined" ? window.location.origin : undefined,
+            files: slice.map((j) => ({
+              clientId: j.item.id,
+              folderId: j.folderId,
+              fileName: j.item.uploadName,
+              mimeType: j.item.mimeType,
+              fileSize: j.item.size,
+            })),
+          }),
+          signal: controller.signal,
+        });
+
+        const sessionData = (await sessionRes.json()) as {
+          success?: boolean;
+          message?: string;
+          error?: string;
+          sessions?: Array<{
+            clientId: string;
+            success: boolean;
+            sessionUri?: string;
+            corsOriginEchoed?: string;
+            error?: string;
+          }>;
+        };
+
+        if (!sessionData.success || !Array.isArray(sessionData.sessions)) {
+          const errMsg =
+            sessionData.message ||
+            sessionData.error ||
+            "ไม่สามารถสร้าง Upload Session กับ Google Drive ได้";
+          slice.forEach((j) => {
+            failedCount += 1;
+            completedCount += 1;
+            updateFileState(j.taskKey, j.item.id, { status: "error", error: errMsg });
+          });
+          continue;
+        }
+
+        sessionData.sessions.forEach((s) => {
+          sessionMap.set(s.clientId, s);
+        });
+      }
+
+      // Step 2: Upload files directly from browser to Google Drive with concurrency = 2
+      const readyJobs: Array<{ job: UploadJob; sessionUri: string }> = [];
+      for (const job of jobs) {
+        const sess = sessionMap.get(job.item.id);
+        if (!sess || !sess.success || !sess.sessionUri) {
+          if (sess) {
+            failedCount += 1;
+            completedCount += 1;
+            updateFileState(job.taskKey, job.item.id, {
+              status: "error",
+              error: sess.error || "ไม่ได้รับ Upload Session URL จาก Google Drive",
+            });
+          }
+          continue;
+        }
+        readyJobs.push({ job, sessionUri: sess.sessionUri });
+      }
+
+      const lastUiUpdateByFile = new Map<string, number>();
+
+      await runWithConcurrency(
+        readyJobs,
+        2,
+        async ({ job, sessionUri }) => {
+          if (controller.signal.aborted) {
+            aborted = true;
+            return;
+          }
+
+          updateFileState(job.taskKey, job.item.id, {
+            status: "uploading",
+            error: undefined,
+            progress: 0,
+            uploadedBytes: 0,
+          });
+          refreshBannerProgress(job.item.uploadName);
+
+          try {
+            await uploadFileToDriveSession({
+              file: job.item.file,
+              sessionUri,
+              mimeType: job.item.mimeType,
+              signal: controller.signal,
+              onProgress: (uploadedBytes, totalBytes) => {
+                bytesByFileId.set(job.item.id, uploadedBytes);
+                const now = Date.now();
+                const last = lastUiUpdateByFile.get(job.item.id) || 0;
+                if (now - last >= 100 || uploadedBytes >= totalBytes) {
+                  lastUiUpdateByFile.set(job.item.id, now);
+                  const pct =
+                    totalBytes > 0
+                      ? Math.min(100, Math.round((uploadedBytes / totalBytes) * 100))
+                      : 100;
+                  updateFileState(job.taskKey, job.item.id, {
+                    uploadedBytes,
+                    progress: pct,
+                  });
+                  refreshBannerProgress(job.item.uploadName);
+                }
+              },
+            });
+
+            bytesByFileId.set(job.item.id, job.item.size);
+            succeededCount += 1;
+            completedCount += 1;
+            updateFileState(job.taskKey, job.item.id, {
+              status: "done",
+              uploadedBytes: job.item.size,
+              progress: 100,
+              error: undefined,
+            });
+            refreshBannerProgress(job.item.uploadName);
+          } catch (err) {
+            if (err instanceof DriveUploadError && err.code === "ABORTED") {
+              aborted = true;
+              updateFileState(job.taskKey, job.item.id, {
+                status: "pending",
+                error: undefined,
+              });
+              return;
+            }
+
+            if (err instanceof DriveUploadError && err.code === "CORS_OR_NETWORK") {
+              corsSuspected = true;
+            }
+
+            const errMsg =
+              err instanceof Error ? err.message : "เกิดข้อผิดพลาดระหว่างอัปโหลดไฟล์";
+            failedCount += 1;
+            completedCount += 1;
+            updateFileState(job.taskKey, job.item.id, {
+              status: "error",
+              error: errMsg,
+            });
+            refreshBannerProgress(job.item.uploadName);
+          }
+        },
+        controller.signal
+      );
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError") {
+        aborted = true;
+      } else {
+        const errMsg =
+          err instanceof Error ? err.message : "เกิดข้อผิดพลาดในการเชื่อมต่อระบบอัปโหลด";
+        jobs.forEach((j) => {
+          updateFileState(j.taskKey, j.item.id, { status: "error", error: errMsg });
+        });
+        failedCount = jobs.length + missingFolderFailures.length;
+      }
+    } finally {
+      setIsUploadingFiles(false);
+      setUploadBannerProgress(null);
+      uploadAbortControllerRef.current = null;
+    }
+
+    return {
+      succeeded: succeededCount,
+      failed: failedCount,
+      total: jobs.length + missingFolderFailures.length,
+      aborted,
+      corsSuspected,
+    };
+  };
+
+  const handleUploadExistingTaskFiles = async (task: Task, onlyFailed = false) => {
+    const key = getTaskKey(task.sheetName, task.row);
+    const linkInfo = folderLinksMap[key];
+    const thUrl = (linkInfo?.thUrl !== undefined ? linkInfo.thUrl : task.uploadUrl || "").trim();
+    const interUrl = (
+      linkInfo?.interUrl !== undefined ? linkInfo.interUrl : task.interFolderUrl || ""
+    ).trim();
+
+    const summary = await uploadFilesForTargets([
+      {
+        taskKey: key,
+        thFolderId: extractDriveFolderId(thUrl),
+        interFolderId: extractDriveFolderId(interUrl),
+        onlyFailed,
+      },
+    ]);
+
+    if (summary.aborted) {
+      showDropToast("warning", "ยกเลิกการอัปโหลดไฟล์แล้ว");
+    } else if (summary.total > 0) {
+      if (summary.failed === 0) {
+        showDropToast("info", `อัปโหลดไฟล์แถว #${task.row} สำเร็จครบ ${summary.succeeded} ไฟล์`);
+      } else {
+        showDropToast(
+          "error",
+          summary.corsSuspected
+            ? `อัปโหลดล้มเหลว ${summary.failed}/${summary.total} ไฟล์ (อาจติด CORS จาก Apps Script Resumable Session)`
+            : `อัปโหลดแถว #${task.row}: สำเร็จ ${summary.succeeded} · ล้มเหลว ${summary.failed} ไฟล์`
+        );
+      }
+    }
+  };
+
+  // ดำเนินการสร้างโฟลเดอร์ทันที (ไม่มีการนับถอยหลัง) และอัปโหลดไฟล์ที่ผูกไว้ให้อัตโนมัติ
   const handleSyncFolders = async () => {
     if (selectedTaskKeys.length === 0) {
       alert("กรุณาเลือกงานอย่างน้อย 1 รายการเพื่อสร้างโฟลเดอร์");
@@ -1825,6 +2638,18 @@ export default function HomePage() {
     const selectedTasks = tasks.filter((t) =>
       selectedTaskKeys.includes(getTaskKey(t.sheetName, t.row))
     );
+
+    const unconfirmedExistingRows = selectedTasks.filter((t) => {
+      const q = uploadQueueMapRef.current[getTaskKey(t.sheetName, t.row)];
+      return Boolean(q && q.hasExistingBothLinksWarning && !q.confirmedUploadToExisting);
+    });
+    if (unconfirmedExistingRows.length > 0) {
+      const rowList = unconfirmedExistingRows.map((t) => `#${t.row}`).join(", ");
+      alert(
+        `แถว ${rowList} มีลิงก์ TH & INTER อยู่แล้ว กรุณากดเปิดลิงก์เช็กก่อนแล้วกดปุ่ม "ยืนยันอัปโหลดเข้าโฟลเดอร์เดิม" หรือยกเลิกคิวไฟล์ของแถวนั้นก่อนครับ`
+      );
+      return;
+    }
 
     const tasksToSync = selectedTasks.map((t) => {
       const key = getTaskKey(t.sheetName, t.row);
@@ -1860,6 +2685,13 @@ export default function HomePage() {
     const controller = new AbortController();
     syncAbortControllerRef.current = controller;
 
+    const pendingUploadTargets: Array<{
+      taskKey: string;
+      thFolderId: string;
+      interFolderId: string;
+    }> = [];
+    let syncedFolderCount = 0;
+
     try {
       const res = await fetch("/api/sync", {
         method: "POST",
@@ -1875,6 +2707,8 @@ export default function HomePage() {
         setSyncResult(result);
 
         if (result.updatedTasks && Array.isArray(result.updatedTasks)) {
+          syncedFolderCount = result.updatedTasks.length;
+
           // 1. อัปเดตเฉพาะแถวที่เพิ่งสร้างโฟลเดอร์เสร็จลง IndexedDB ทันทีใน 0ms โดยไม่ต้องโหลดชีตใหม่!
           await patchCreatedFoldersInIndexedDB(result.updatedTasks);
 
@@ -1914,6 +2748,19 @@ export default function HomePage() {
               updatedRealNames[key] = u.taskName;
             }
             nextCompleted.add(key);
+
+            const q = uploadQueueMapRef.current[key];
+            if (q && q.items.some((item) => item.enabled && item.status !== "done")) {
+              pendingUploadTargets.push({
+                taskKey: key,
+                thFolderId: (u.thFolderId || extractDriveFolderId(u.thFolderUrl) || "").trim(),
+                interFolderId: (
+                  u.interFolderId ||
+                  extractDriveFolderId(u.interFolderUrl) ||
+                  ""
+                ).trim(),
+              });
+            }
           });
 
           // อัปเดตชื่องานจริงที่ก๊อปปี้มาจาก Google Drive ทันที
@@ -1964,6 +2811,30 @@ export default function HomePage() {
       setIsSyncing(false);
       setSyncingTaskKeys([]);
       syncAbortControllerRef.current = null;
+    }
+
+    // ขั้นตอนที่ 2: อัปโหลดไฟล์ที่ผูกไว้เข้าโฟลเดอร์ TH & INTER อัตโนมัติทันที
+    if (pendingUploadTargets.length > 0) {
+      const uploadSummary = await uploadFilesForTargets(pendingUploadTargets);
+      if (uploadSummary.total > 0) {
+        const finalMsg = uploadSummary.aborted
+          ? `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน (ยกเลิกการอัปโหลดไฟล์กลางคัน — สำเร็จ ${uploadSummary.succeeded}/${uploadSummary.total} ไฟล์)`
+          : uploadSummary.failed === 0
+          ? `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน และอัปโหลดไฟล์ครบ ${uploadSummary.succeeded}/${uploadSummary.total} ไฟล์แล้ว!`
+          : uploadSummary.corsSuspected
+          ? `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน แต่อัปโหลดไฟล์ล้มเหลว ${uploadSummary.failed}/${uploadSummary.total} ไฟล์ (อาจติด CORS จาก Resumable Session — ตรวจสอบในแถวงาน)`
+          : `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน · อัปโหลดสำเร็จ ${uploadSummary.succeeded}/${uploadSummary.total} ไฟล์ (ล้มเหลว ${uploadSummary.failed} ไฟล์ กดลองใหม่ได้ที่แถวงาน)`;
+
+        setSyncResult((prev) => (prev ? { ...prev, message: finalMsg } : prev));
+        showDropToast(
+          uploadSummary.aborted
+            ? "warning"
+            : uploadSummary.failed === 0
+            ? "info"
+            : "error",
+          finalMsg
+        );
+      }
     }
   };
 
@@ -2724,8 +3595,17 @@ export default function HomePage() {
                 key={dateSheet}
                 className="bg-white rounded-[22px] border border-black/[0.08] shadow-[0_2px_16px_rgba(0,0,0,0.03)] overflow-hidden mb-6"
               >
-                {/* Date Group Header */}
-                <div className="bg-[#F2F2F7]/80 px-5 py-3.5 border-b border-black/[0.06] flex items-center justify-between flex-wrap gap-2">
+                {/* Date Group Header (Batch Folder Drop Zone) */}
+                <div
+                  onDragOver={(e) => handleDateHeaderDragOver(e, dateSheet)}
+                  onDragLeave={(e) => handleDateHeaderDragLeave(e, dateSheet)}
+                  onDrop={(e) => void handleDateHeaderDrop(e, dateSheet, dateTasks)}
+                  className={`px-5 py-3.5 border-b flex items-center justify-between flex-wrap gap-2 transition-all ${
+                    dragOverDateSheet === dateSheet
+                      ? "bg-[#007AFF]/12 border-[#007AFF] ring-2 ring-inset ring-[#007AFF]/40"
+                      : "bg-[#F2F2F7]/80 border-black/[0.06]"
+                  }`}
+                >
                   <div className="flex items-center gap-2.5">
                     <div className="w-8 h-8 rounded-xl bg-[#007AFF]/10 text-[#007AFF] flex items-center justify-center shadow-2xs">
                       <Calendar className="w-4 h-4" />
@@ -2740,6 +3620,20 @@ export default function HomePage() {
                       <span className="text-xs bg-black/5 text-[#8E8E93] font-semibold px-2 py-0.5 rounded-full">
                         {dateTasks.length} รายการ
                       </span>
+                      {dragOverDateSheet === dateSheet ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-[#007AFF] bg-white px-2.5 py-0.5 rounded-full border border-[#007AFF]/40 shadow-2xs animate-pulse">
+                          <Upload className="w-3 h-3" />
+                          <span>ปล่อยโฟลเดอร์เพื่อจับคู่ตาม NO. อัตโนมัติ</span>
+                        </span>
+                      ) : (
+                        <span
+                          className="hidden md:inline-flex items-center gap-1 text-[11px] text-[#8E8E93] bg-white/70 px-2 py-0.5 rounded-full border border-dashed border-black/15"
+                          title="ลากหลายโฟลเดอร์จากคอมมาวางที่แถบนี้เพื่อจับคู่ตามเลข NO. อัตโนมัติ หรือลากวางลงแถวงานโดยตรง"
+                        >
+                          <Upload className="w-3 h-3 text-[#007AFF]/70" />
+                          <span>ลากโฟลเดอร์วางที่นี่จับคู่ NO.</span>
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -2867,8 +3761,13 @@ export default function HomePage() {
                           <tr
                             key={key}
                             onClick={() => toggleSelectTask(key)}
+                            onDragOver={(e) => handleRowDragOver(e, key)}
+                            onDragLeave={(e) => handleRowDragLeave(e, key)}
+                            onDrop={(e) => void handleRowDrop(e, task, dateTasks)}
                             className={`transition-all duration-150 cursor-pointer ${
-                              isSyncingThis
+                              dragOverTaskKey === key
+                                ? "bg-[#007AFF]/[0.14] ring-2 ring-inset ring-[#007AFF]"
+                                : isSyncingThis
                                 ? "bg-[#FF9500]/10 animate-pulse"
                                 : isJustCompleted
                                 ? "bg-[#34C759]/[0.08] hover:bg-[#34C759]/[0.12]"
@@ -2963,6 +3862,37 @@ export default function HomePage() {
                                         <span className="w-1.5 h-1.5 rounded-full bg-[#FF9500] animate-pulse" />
                                         <span>พร้อมเปลี่ยนชื่อโฟลเดอร์ใน Drive</span>
                                       </div>
+                                    )}
+                                    {dragOverTaskKey === key && (
+                                      <div className="flex items-center gap-1 text-[10px] text-[#007AFF] font-semibold">
+                                        <Upload className="w-3 h-3" />
+                                        <span>ปล่อยโฟลเดอร์เพื่อใส่ชื่องานและคิวอัปโหลดแถว #{task.row}</span>
+                                      </div>
+                                    )}
+                                    {uploadQueueMap[key] && (
+                                      <TaskUploadQueueBadge
+                                        queue={uploadQueueMap[key]}
+                                        hasBothLinks={hasBothFolderLinks(task)}
+                                        isUploading={isUploadingFiles}
+                                        onToggleExpand={() => handleToggleQueueExpand(key)}
+                                        onClearQueue={() => handleClearTaskQueue(key)}
+                                        onToggleFileEnabled={(fileId) =>
+                                          handleToggleQueueFileEnabled(key, fileId)
+                                        }
+                                        onToggleFileTarget={(fileId) =>
+                                          handleToggleQueueFileTarget(key, fileId)
+                                        }
+                                        onAddSharedPsdClones={() => handleAddSharedPsdClones(key)}
+                                        onConfirmUploadToExisting={() =>
+                                          handleConfirmUploadToExisting(key)
+                                        }
+                                        onUploadExistingNow={() =>
+                                          void handleUploadExistingTaskFiles(task, false)
+                                        }
+                                        onRetryFailed={() =>
+                                          void handleUploadExistingTaskFiles(task, true)
+                                        }
+                                      />
                                     )}
                                   </div>
                                 );
@@ -3151,6 +4081,29 @@ export default function HomePage() {
         )}
       </main>
 
+      {/* Toast แจ้งผลการลากวางโฟลเดอร์ */}
+      {dropFeedbackToast && (
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] px-4 py-2.5 rounded-full bg-white/95 shadow-lg border border-black/[0.08] backdrop-blur-xl text-xs font-semibold flex items-center gap-2">
+          <div
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              dropFeedbackToast.type === "error"
+                ? "bg-[#FF3B30]"
+                : dropFeedbackToast.type === "warning"
+                ? "bg-[#FF9500]"
+                : "bg-[#34C759]"
+            }`}
+          />
+          <span className="text-[#1C1C1E]">{dropFeedbackToast.message}</span>
+          <button
+            type="button"
+            onClick={() => setDropFeedbackToast(null)}
+            className="ml-1 text-[#8E8E93] hover:text-[#1C1C1E] cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* iOS 18 Dynamic Island Floating Dock */}
       <aside className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[94vw] sm:w-auto max-w-[96vw] bg-[#1C1C1E]/92 backdrop-blur-2xl border border-white/12 py-2 px-3 rounded-2xl sm:rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.35)] text-white transition-all ring-1 ring-white/10">
         {isSyncing ? (
@@ -3172,65 +4125,121 @@ export default function HomePage() {
               <span>ยกเลิก (Esc)</span>
             </button>
           </div>
+        ) : isUploadingFiles ? (
+          // สถานะกำลังอัปโหลดไฟล์ตรงเข้า Google Drive
+          <div className="flex items-center justify-between gap-3 sm:gap-5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Loader2 className="w-4 h-4 animate-spin text-[#34C759] shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-semibold text-white whitespace-nowrap">
+                  กำลังอัปโหลดไฟล์ขึ้น Drive... (
+                  {uploadBannerProgress?.completed || 0}/{uploadBannerProgress?.total || 0}){" "}
+                  <span className="font-mono text-[#34C759]">
+                    {uploadBannerProgress?.percent || 0}%
+                  </span>
+                </div>
+                {uploadBannerProgress?.currentFileName && (
+                  <div className="text-[10px] text-white/65 truncate max-w-[260px] sm:max-w-[360px]">
+                    {uploadBannerProgress.currentFileName}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <button
+              onClick={handleCancelUpload}
+              className="px-3.5 py-1.5 text-xs font-semibold text-[#FF3B30] bg-[#FF3B30]/20 hover:bg-[#FF3B30]/30 active:scale-95 border border-[#FF3B30]/30 rounded-full transition-all cursor-pointer inline-flex items-center gap-1.5 shrink-0"
+              title="ยกเลิกการอัปโหลดไฟล์ หรือกดปุ่ม Esc"
+            >
+              <X className="w-3.5 h-3.5 text-[#FF3B30]" />
+              <span>ยกเลิก (Esc)</span>
+            </button>
+          </div>
         ) : (
           // สถานะปกติพร้อมกดสร้างโฟลเดอร์ (แถวเดียวกระชับบนจอปกติ / เรียงเป็นระเบียบบนจอมือถือ)
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
-            <div className="flex items-center justify-between sm:justify-start gap-2.5 shrink-0">
-              <button
-                onClick={handleSelectAllPending}
-                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-white/15 hover:bg-white/25 active:scale-95 rounded-full border border-white/10 transition-all inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <CheckSquare className="w-3.5 h-3.5 text-[#007AFF] shrink-0" />
-                <span>เลือกงานที่ยังไม่เสร็จ</span>
-              </button>
-              <span className="text-xs text-white/70 font-medium whitespace-nowrap">
-                เลือกไว้ <span className="bg-white/15 text-white px-2 py-0.5 rounded-full font-mono font-bold text-xs tabular-nums">{selectedTaskKeys.length}</span> งาน
-              </span>
-            </div>
+          (() => {
+            const queuedSelectedFileCount = selectedTaskKeys.reduce((sum, key) => {
+              const q = uploadQueueMap[key];
+              if (!q) return sum;
+              if (q.hasExistingBothLinksWarning && !q.confirmedUploadToExisting) return sum;
+              return (
+                sum +
+                q.items.filter((item) => item.enabled && item.status !== "done").length
+              );
+            }, 0);
 
-            <div className="hidden sm:block w-px h-5 bg-white/15 shrink-0" />
+            return (
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
+                <div className="flex items-center justify-between sm:justify-start gap-2.5 shrink-0">
+                  <button
+                    onClick={handleSelectAllPending}
+                    className="px-3.5 py-1.5 text-xs font-semibold text-white bg-white/15 hover:bg-white/25 active:scale-95 rounded-full border border-white/10 transition-all inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <CheckSquare className="w-3.5 h-3.5 text-[#007AFF] shrink-0" />
+                    <span>เลือกงานที่ยังไม่เสร็จ</span>
+                  </button>
+                  <span className="text-xs text-white/70 font-medium whitespace-nowrap">
+                    เลือกไว้ <span className="bg-white/15 text-white px-2 py-0.5 rounded-full font-mono font-bold text-xs tabular-nums">{selectedTaskKeys.length}</span> งาน
+                  </span>
+                </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              {(dirtyProductItems.length > 0 || isSavingAnyProduct) && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void saveProductsBatch(
-                      dirtyProductItems.map(({ sheetName, row, product }) => ({
-                        sheetName,
-                        row,
-                        product,
-                      }))
-                    )
-                  }
-                  disabled={isSavingAnyProduct || dirtyProductItems.length === 0}
-                  className="flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#34C759] hover:bg-[#2DB34E] active:scale-[0.98] rounded-full shadow-[0_4px_14px_rgba(52,199,89,0.35)] disabled:opacity-50 disabled:cursor-not-allowed transition-all cursor-pointer"
-                  title="บันทึกช่อง Products ที่แก้ไขไว้ทั้งหมดลง Google Sheets โดยไม่สร้างโฟลเดอร์และไม่เปลี่ยนสถานะ"
-                >
-                  {isSavingAnyProduct ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-white shrink-0" />
-                      <span>กำลังบันทึก...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Save className="w-3.5 h-3.5 text-white shrink-0" />
-                      <span>บันทึก Products ({dirtyProductItems.length})</span>
-                    </>
+                <div className="hidden sm:block w-px h-5 bg-white/15 shrink-0" />
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {(dirtyProductItems.length > 0 || isSavingAnyProduct) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void saveProductsBatch(
+                          dirtyProductItems.map(({ sheetName, row, product }) => ({
+                            sheetName,
+                            row,
+                            product,
+                          }))
+                        )
+                      }
+                      disabled={isSavingAnyProduct || dirtyProductItems.length === 0}
+                      className="flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#34C759] hover:bg-[#2DB34E] active:scale-[0.98] rounded-full shadow-[0_4px_14px_rgba(52,199,89,0.35)] disabled:opacity-50 disabled:cursor-not-allowed transition-all cursor-pointer"
+                      title="บันทึกช่อง Products ที่แก้ไขไว้ทั้งหมดลง Google Sheets โดยไม่สร้างโฟลเดอร์และไม่เปลี่ยนสถานะ"
+                    >
+                      {isSavingAnyProduct ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-white shrink-0" />
+                          <span>กำลังบันทึก...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Save className="w-3.5 h-3.5 text-white shrink-0" />
+                          <span>บันทึก Products ({dirtyProductItems.length})</span>
+                        </>
+                      )}
+                    </button>
                   )}
-                </button>
-              )}
 
-              <button
-                onClick={handleSyncFolders}
-                disabled={selectedTaskKeys.length === 0}
-                className="flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#007AFF] hover:bg-[#0066D6] active:scale-[0.98] rounded-full shadow-[0_4px_16px_rgba(0,122,255,0.4)] disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-white shrink-0" />
-                <span>สร้างโฟลเดอร์ TH & INTER ({selectedTaskKeys.length} งาน)</span>
-              </button>
-            </div>
-          </div>
+                  <button
+                    onClick={handleSyncFolders}
+                    disabled={selectedTaskKeys.length === 0}
+                    className="flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#007AFF] hover:bg-[#0066D6] active:scale-[0.98] rounded-full shadow-[0_4px_16px_rgba(0,122,255,0.4)] disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer"
+                  >
+                    {queuedSelectedFileCount > 0 ? (
+                      <>
+                        <Upload className="w-3.5 h-3.5 text-white shrink-0" />
+                        <span>
+                          สร้างโฟลเดอร์ &amp; อัปโหลด ({selectedTaskKeys.length} งาน ·{" "}
+                          {queuedSelectedFileCount} ไฟล์)
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5 text-white shrink-0" />
+                        <span>สร้างโฟลเดอร์ TH &amp; INTER ({selectedTaskKeys.length} งาน)</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            );
+          })()
         )}
       </aside>
 
@@ -3498,6 +4507,35 @@ export default function HomePage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Modal: เลือกแถวงานเมื่อโยนหลายโฟลเดอร์แล้วเลข NO. ซ้ำหลายหมวดหรือไม่ตรง */}
+      {folderMatchDialog && (
+        <FolderMatchModal
+          dateSheet={folderMatchDialog.dateSheet}
+          dateTasks={folderMatchDialog.dateTasks}
+          autoMatchedCount={folderMatchDialog.autoMatchedCount}
+          pendingMatches={folderMatchDialog.pendingMatches}
+          alreadyAssignedKeys={folderMatchDialog.alreadyAssignedKeys}
+          onClose={() => setFolderMatchDialog(null)}
+          onConfirm={(assignments) => {
+            let appliedCount = 0;
+            assignments.forEach(({ folder, taskKey }) => {
+              if (!taskKey) return;
+              const targetTask = tasks.find(
+                (t) => getTaskKey(t.sheetName, t.row) === taskKey
+              );
+              if (targetTask) {
+                applyFolderToTask(targetTask, folder);
+                appliedCount += 1;
+              }
+            });
+            setFolderMatchDialog(null);
+            if (appliedCount > 0) {
+              showDropToast("info", `ผูกโฟลเดอร์ที่เลือกเพิ่มอีก ${appliedCount} งานเรียบร้อยแล้ว`);
+            }
+          }}
+        />
       )}
     </div>
   );
