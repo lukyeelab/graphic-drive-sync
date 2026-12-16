@@ -39,6 +39,7 @@ export const updateProductsBatchRequestSchema = z.object({
 export const uploadSessionFileSchema = z.object({
   clientId: z.string().min(1, "กรุณาระบุ clientId"),
   folderId: z.string().min(1, "กรุณาระบุ folderId ปลายทาง"),
+  replaceFileId: z.string().optional(),
   fileName: z.string().min(1, "กรุณาระบุชื่อไฟล์").max(255, "ชื่อไฟล์ยาวเกินไป"),
   mimeType: z.string().default("application/octet-stream"),
   fileSize: z.number().int().min(0, "ขนาดไฟล์ต้องไม่ติดลบ"),
@@ -52,6 +53,18 @@ export const createUploadSessionsRequestSchema = z.object({
   origin: z.string().url().optional(),
 });
 
+export const listFolderFilesRequestSchema = z.object({
+  folders: z
+    .array(
+      z.object({
+        key: z.string().min(1),
+        folderId: z.string().min(1),
+      })
+    )
+    .min(1, "กรุณาระบุโฟลเดอร์อย่างน้อย 1 รายการ")
+    .max(10),
+});
+
 export type GetTasksQuery = z.infer<typeof getTasksQuerySchema>;
 export type BatchTaskItem = z.infer<typeof batchTaskItemSchema>;
 export type SyncFolderBatchRequest = z.infer<typeof syncFolderBatchRequestSchema>;
@@ -59,3 +72,4 @@ export type UpdateProductItem = z.infer<typeof updateProductItemSchema>;
 export type UpdateProductsBatchRequest = z.infer<typeof updateProductsBatchRequestSchema>;
 export type UploadSessionFileItem = z.infer<typeof uploadSessionFileSchema>;
 export type CreateUploadSessionsRequest = z.infer<typeof createUploadSessionsRequestSchema>;
+export type ListFolderFilesRequest = z.infer<typeof listFolderFilesRequestSchema>;

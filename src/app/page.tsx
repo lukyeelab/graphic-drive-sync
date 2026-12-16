@@ -46,22 +46,32 @@ import {
   ProductCatalogRecord,
 } from "@/lib/indexedDbCache";
 import { ProductCombobox, ProductSaveStatus } from "@/components/ProductCombobox";
-import { TaskUploadQueueBadge } from "@/components/TaskUploadQueueBadge";
+import {
+  TaskUploadQueueDetailRow,
+  TaskUploadQueuePill,
+} from "@/components/TaskUploadQueueBadge";
 import {
   FolderMatchModal,
   FolderMatchTaskOption,
 } from "@/components/FolderMatchModal";
 import {
   classifyTopLevelEntries,
+  createQueuedFilesForTarget,
   createSharedPsdClonesForQueue,
   DroppedFolderResult,
+  ExistingDriveFileInfo,
+  ExistingFileConflictMode,
   extractDriveFolderId,
   extractDroppedEntriesSync,
+  findDuplicateEnabledUploadNames,
   matchFoldersToDateTasks,
   PendingChoiceFolder,
   QueuedUploadFile,
   readDroppedFoldersFromEntries,
+  resolveDriveConflictForFile,
+  TaskDriveFilesState,
   TaskUploadQueue,
+  UploadTargetSide,
 } from "@/lib/folderUpload";
 import {
   DriveUploadError,
@@ -565,6 +575,8 @@ export default function HomePage() {
   // ระบบลากโฟลเดอร์ลงตาราง + คิวอัปโหลดไฟล์ขึ้น Google Drive (TH & INTER)
   const [uploadQueueMap, setUploadQueueMap] = useState<Record<string, TaskUploadQueue>>({});
   const uploadQueueMapRef = useRef<Record<string, TaskUploadQueue>>({});
+  const [driveFilesMap, setDriveFilesMap] = useState<Record<string, TaskDriveFilesState>>({});
+  const driveFilesMapRef = useRef<Record<string, TaskDriveFilesState>>({});
   const [dragOverTaskKey, setDragOverTaskKey] = useState<string | null>(null);
   const [dragOverDateSheet, setDragOverDateSheet] = useState<string | null>(null);
   const [isUploadingFiles, setIsUploadingFiles] = useState<boolean>(false);
@@ -582,15 +594,21 @@ export default function HomePage() {
     alreadyAssignedKeys: Set<string>;
   } | null>(null);
   const [dropFeedbackToast, setDropFeedbackToast] = useState<{
+    id: number;
     type: "info" | "warning" | "error";
     message: string;
   } | null>(null);
-  const dropToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [isToastHovered, setIsToastHovered] = useState<boolean>(false);
+  const toastIdSeqRef = useRef<number>(0);
   const uploadAbortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     uploadQueueMapRef.current = uploadQueueMap;
   }, [uploadQueueMap]);
+
+  useEffect(() => {
+    driveFilesMapRef.current = driveFilesMap;
+  }, [driveFilesMap]);
 
   // ป้องกันเบราว์เซอร์เปิดไฟล์เมื่อวางพลาดนอกโซน Drop
   useEffect(() => {
@@ -647,9 +665,6 @@ export default function HomePage() {
       }
       if (uploadAbortControllerRef.current) {
         uploadAbortControllerRef.current.abort();
-      }
-      if (dropToastTimerRef.current) {
-        clearTimeout(dropToastTimerRef.current);
       }
       Object.values(savedTimers).forEach((timerId) => clearTimeout(timerId));
     };
@@ -1911,13 +1926,9 @@ export default function HomePage() {
   };
 
   const showDropToast = (type: "info" | "warning" | "error", message: string) => {
-    setDropFeedbackToast({ type, message });
-    if (dropToastTimerRef.current) {
-      clearTimeout(dropToastTimerRef.current);
-    }
-    dropToastTimerRef.current = setTimeout(() => {
-      setDropFeedbackToast(null);
-    }, 4500);
+    toastIdSeqRef.current += 1;
+    setIsToastHovered(false);
+    setDropFeedbackToast({ id: toastIdSeqRef.current, type, message });
   };
 
   const hasBothFolderLinks = (task: Task): boolean => {
@@ -1928,6 +1939,108 @@ export default function HomePage() {
       linkInfo?.interUrl !== undefined ? linkInfo.interUrl : task.interFolderUrl || ""
     ).trim();
     return Boolean(thUrl && interUrl);
+  };
+
+  const fetchExistingDriveFilesByIds = async (
+    taskKey: string,
+    thFolderId: string,
+    interFolderId: string
+  ) => {
+    const folders: Array<{ key: string; folderId: string }> = [];
+    if (thFolderId) folders.push({ key: "th", folderId: thFolderId });
+    if (interFolderId) folders.push({ key: "inter", folderId: interFolderId });
+    if (folders.length === 0) return;
+
+    setDriveFilesMap((prev) => ({
+      ...prev,
+      [taskKey]: {
+        loading: true,
+        loaded: prev[taskKey]?.loaded || false,
+        error: undefined,
+        th: prev[taskKey]?.th || [],
+        inter: prev[taskKey]?.inter || [],
+      },
+    }));
+
+    try {
+      const res = await fetch("/api/folder-files", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folders }),
+      });
+
+      const data = (await res.json()) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+        folders?: Record<
+          string,
+          {
+            folderId: string;
+            files?: ExistingDriveFileInfo[];
+            error?: string;
+          }
+        >;
+      };
+
+      if (!data.success || !data.folders) {
+        setDriveFilesMap((prev) => ({
+          ...prev,
+          [taskKey]: {
+            loading: false,
+            loaded: false,
+            error:
+              data.message ||
+              data.error ||
+              "ไม่สามารถตรวจสอบไฟล์เดิมในโฟลเดอร์ Drive ได้",
+            th: prev[taskKey]?.th || [],
+            inter: prev[taskKey]?.inter || [],
+          },
+        }));
+        return;
+      }
+
+      const thInfo = data.folders.th;
+      const interInfo = data.folders.inter;
+      const folderErr = [thInfo?.error, interInfo?.error].filter(Boolean).join(" · ");
+
+      setDriveFilesMap((prev) => ({
+        ...prev,
+        [taskKey]: {
+          loading: false,
+          loaded: true,
+          error: folderErr || undefined,
+          th: Array.isArray(thInfo?.files) ? thInfo.files : [],
+          inter: Array.isArray(interInfo?.files) ? interInfo.files : [],
+        },
+      }));
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "เชื่อมต่อเพื่อตรวจไฟล์ใน Drive ไม่สำเร็จ";
+      setDriveFilesMap((prev) => ({
+        ...prev,
+        [taskKey]: {
+          loading: false,
+          loaded: false,
+          error: msg,
+          th: prev[taskKey]?.th || [],
+          inter: prev[taskKey]?.inter || [],
+        },
+      }));
+    }
+  };
+
+  const fetchExistingDriveFilesForTask = (task: Task) => {
+    const key = getTaskKey(task.sheetName, task.row);
+    const linkInfo = folderLinksMap[key];
+    const thUrl = (linkInfo?.thUrl !== undefined ? linkInfo.thUrl : task.uploadUrl || "").trim();
+    const interUrl = (
+      linkInfo?.interUrl !== undefined ? linkInfo.interUrl : task.interFolderUrl || ""
+    ).trim();
+    const thFolderId = extractDriveFolderId(thUrl);
+    const interFolderId = extractDriveFolderId(interUrl);
+    if (!thFolderId && !interFolderId) return;
+    void fetchExistingDriveFilesByIds(key, thFolderId, interFolderId);
   };
 
   const applyFolderToTask = (task: Task, folder: DroppedFolderResult) => {
@@ -1946,6 +2059,7 @@ export default function HomePage() {
           folderName: folder.folderName,
           items: folder.items,
           skipped: folder.skipped,
+          conflictMode: prev[key]?.conflictMode || "overwrite",
           hasExistingBothLinksWarning: false,
           confirmedUploadToExisting: false,
           isExpanded: false,
@@ -1958,12 +2072,15 @@ export default function HomePage() {
           folderName: folder.folderName,
           items: folder.items,
           skipped: folder.skipped,
+          conflictMode: prev[key]?.conflictMode || "overwrite",
           hasExistingBothLinksWarning: true,
           confirmedUploadToExisting: false,
           isExpanded: true,
         },
       }));
     }
+
+    fetchExistingDriveFilesForTask(task);
   };
 
   const applyLooseFilesToTask = (task: Task, looseFiles: File[]) => {
@@ -1986,12 +2103,15 @@ export default function HomePage() {
           folderName: existing?.folderName || (taskNamesMap[key] || task.taskName || "ไฟล์ที่วาง"),
           items: mergedItems,
           skipped: mergedSkipped,
+          conflictMode: existing?.conflictMode || "overwrite",
           hasExistingBothLinksWarning: hasBoth,
           confirmedUploadToExisting: existing?.confirmedUploadToExisting || false,
           isExpanded: true,
         },
       };
     });
+
+    fetchExistingDriveFilesForTask(task);
   };
 
   const handleToggleQueueExpand = (key: string) => {
@@ -2045,6 +2165,58 @@ export default function HomePage() {
     });
   };
 
+  const handleMoveQueueFileToTarget = (
+    key: string,
+    fileId: string,
+    target: UploadTargetSide
+  ) => {
+    setUploadQueueMap((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [key]: {
+          ...cur,
+          items: cur.items.map((item) =>
+            item.id === fileId ? { ...item, target } : item
+          ),
+        },
+      };
+    });
+  };
+
+  const handleAddLooseFilesToTarget = (
+    task: Task,
+    files: File[],
+    target: UploadTargetSide
+  ) => {
+    const key = getTaskKey(task.sheetName, task.row);
+    const { items, skipped } = createQueuedFilesForTarget(files, target);
+    if (items.length === 0) {
+      if (skipped.length > 0) {
+        showDropToast(
+          "warning",
+          `ข้าม ${skipped.length} ไฟล์ (รองรับเฉพาะ .psd, .psb, รูปภาพ และวิดีโอที่ไม่ใช่ Screenshot)`
+        );
+      }
+      return;
+    }
+
+    setUploadQueueMap((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [key]: {
+          ...cur,
+          items: [...cur.items, ...items],
+          skipped: [...cur.skipped, ...skipped],
+        },
+      };
+    });
+    showDropToast("info", `เพิ่ม ${items.length} ไฟล์เข้าฝั่ง ${target} แถว #${task.row} แล้ว`);
+  };
+
   const handleAddSharedPsdClones = (key: string) => {
     setUploadQueueMap((prev) => {
       const cur = prev[key];
@@ -2070,6 +2242,20 @@ export default function HomePage() {
         [key]: {
           ...cur,
           confirmedUploadToExisting: true,
+        },
+      };
+    });
+  };
+
+  const handleChangeConflictMode = (key: string, mode: ExistingFileConflictMode) => {
+    setUploadQueueMap((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [key]: {
+          ...cur,
+          conflictMode: mode,
         },
       };
     });
@@ -2294,6 +2480,8 @@ export default function HomePage() {
       taskKey: string;
       item: QueuedUploadFile;
       folderId: string;
+      effectiveFileName: string;
+      replaceFileId?: string;
     }
 
     const jobs: UploadJob[] = [];
@@ -2305,6 +2493,9 @@ export default function HomePage() {
       if (queue.hasExistingBothLinksWarning && !queue.confirmedUploadToExisting) {
         continue;
       }
+
+      const driveState = driveFilesMapRef.current[target.taskKey];
+      const conflictMode: ExistingFileConflictMode = queue.conflictMode ?? "overwrite";
 
       for (const item of queue.items) {
         if (!item.enabled) continue;
@@ -2325,7 +2516,28 @@ export default function HomePage() {
           });
           continue;
         }
-        jobs.push({ taskKey: target.taskKey, item, folderId });
+
+        let effectiveFileName = item.uploadName;
+        let replaceFileId: string | undefined = undefined;
+        if (driveState?.loaded) {
+          const existingSideFiles =
+            item.target === "INTER" ? driveState.inter : driveState.th;
+          const resolution = resolveDriveConflictForFile(
+            item,
+            existingSideFiles,
+            conflictMode
+          );
+          effectiveFileName = resolution.resolvedUploadName;
+          replaceFileId = resolution.replaceFileId;
+        }
+
+        jobs.push({
+          taskKey: target.taskKey,
+          item,
+          folderId,
+          effectiveFileName,
+          replaceFileId,
+        });
       }
     }
 
@@ -2431,9 +2643,10 @@ export default function HomePage() {
             files: slice.map((j) => ({
               clientId: j.item.id,
               folderId: j.folderId,
-              fileName: j.item.uploadName,
+              fileName: j.effectiveFileName,
               mimeType: j.item.mimeType,
               fileSize: j.item.size,
+              ...(j.replaceFileId ? { replaceFileId: j.replaceFileId } : {}),
             })),
           }),
           signal: controller.signal,
@@ -2586,6 +2799,15 @@ export default function HomePage() {
       uploadAbortControllerRef.current = null;
     }
 
+    // รีเฟรชรายชื่อไฟล์และเลขเวอร์ชันล่าสุดใน Drive หลังอัปโหลดสำเร็จ
+    if (succeededCount > 0) {
+      targets.forEach((t) => {
+        if (t.thFolderId || t.interFolderId) {
+          void fetchExistingDriveFilesByIds(t.taskKey, t.thFolderId, t.interFolderId);
+        }
+      });
+    }
+
     return {
       succeeded: succeededCount,
       failed: failedCount,
@@ -2597,6 +2819,23 @@ export default function HomePage() {
 
   const handleUploadExistingTaskFiles = async (task: Task, onlyFailed = false) => {
     const key = getTaskKey(task.sheetName, task.row);
+    const currentQueue = uploadQueueMapRef.current[key];
+    if (currentQueue) {
+      const duplicates = findDuplicateEnabledUploadNames(currentQueue.items);
+      if (duplicates.length > 0) {
+        setUploadQueueMap((prev) =>
+          prev[key] ? { ...prev, [key]: { ...prev[key], isExpanded: true } } : prev
+        );
+        const dupDesc = duplicates
+          .map((d) => `${d.target}: ${d.uploadName}`)
+          .join(", ");
+        showDropToast(
+          "error",
+          `แถว #${task.row} มีไฟล์ชื่อซ้ำ (${dupDesc}) กรุณาเลือกเพียง 1 ไฟล์ก่อนอัปโหลด`
+        );
+        return;
+      }
+    }
     const linkInfo = folderLinksMap[key];
     const thUrl = (linkInfo?.thUrl !== undefined ? linkInfo.thUrl : task.uploadUrl || "").trim();
     const interUrl = (
@@ -2647,6 +2886,40 @@ export default function HomePage() {
       const rowList = unconfirmedExistingRows.map((t) => `#${t.row}`).join(", ");
       alert(
         `แถว ${rowList} มีลิงก์ TH & INTER อยู่แล้ว กรุณากดเปิดลิงก์เช็กก่อนแล้วกดปุ่ม "ยืนยันอัปโหลดเข้าโฟลเดอร์เดิม" หรือยกเลิกคิวไฟล์ของแถวนั้นก่อนครับ`
+      );
+      return;
+    }
+
+    const duplicateUploadRows = selectedTasks
+      .map((t) => {
+        const k = getTaskKey(t.sheetName, t.row);
+        const q = uploadQueueMapRef.current[k];
+        if (!q) return null;
+        const dups = findDuplicateEnabledUploadNames(q.items);
+        if (dups.length === 0) return null;
+        return { key: k, row: t.row, dups };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    if (duplicateUploadRows.length > 0) {
+      setUploadQueueMap((prev) => {
+        const next = { ...prev };
+        duplicateUploadRows.forEach(({ key: dupKey }) => {
+          if (next[dupKey]) {
+            next[dupKey] = { ...next[dupKey], isExpanded: true };
+          }
+        });
+        return next;
+      });
+      const detail = duplicateUploadRows
+        .map(
+          ({ row, dups }) =>
+            `แถว #${row} (${dups.map((d) => `${d.target}: ${d.uploadName}`).join(", ")})`
+        )
+        .join(" · ");
+      showDropToast(
+        "error",
+        `มีไฟล์ชื่อซ้ำ กรุณาเลือกเพียง 1 ไฟล์ก่อนอัปโหลด: ${detail}`
       );
       return;
     }
@@ -3742,10 +4015,17 @@ export default function HomePage() {
                         const isSelected = selectedTaskKeys.includes(key);
                         const isSyncingThis = syncingTaskKeys.includes(key);
                         const isJustCompleted = justCompletedKeys.has(key);
+                        const taskQueue = uploadQueueMap[key];
+                        const isDetailOpen = Boolean(taskQueue?.isExpanded);
+                        const totalTableCols = showProductsCol ? 11 : 10;
                         const isLastRow = idx === dateTasks.length - 1;
-                        const cellBorder = isLastRow ? "" : "border-b border-[#E5E5EA]/70";
-                        const cornerBl = isLastRow ? "rounded-bl-[22px]" : "";
-                        const cornerBr = isLastRow ? "rounded-br-[22px]" : "";
+                        const cellBorder = isDetailOpen
+                          ? "border-b border-[#E5E5EA]/40"
+                          : isLastRow
+                          ? ""
+                          : "border-b border-[#E5E5EA]/70";
+                        const cornerBl = isLastRow && !isDetailOpen ? "rounded-bl-[22px]" : "";
+                        const cornerBr = isLastRow && !isDetailOpen ? "rounded-br-[22px]" : "";
                         const catStyle = CATEGORY_COLORS[task.category] || {
                           bg: "bg-[#767680]/10",
                           text: "text-[#636366]",
@@ -3758,8 +4038,8 @@ export default function HomePage() {
                             : null;
 
                         return (
+                          <React.Fragment key={key}>
                           <tr
-                            key={key}
                             onClick={() => toggleSelectTask(key)}
                             onDragOver={(e) => handleRowDragOver(e, key)}
                             onDragLeave={(e) => handleRowDragLeave(e, key)}
@@ -3833,7 +4113,7 @@ export default function HomePage() {
                             <td className={`py-3.5 px-2 text-center font-mono font-bold text-[#1C1C1E] ${cellBorder}`}>
                               {task.no || "-"}
                             </td>
-                            <td className={`py-3.5 px-4 ${showProductsCol ? "min-w-[220px]" : "min-w-[270px]"} ${cellBorder}`} onClick={(e) => e.stopPropagation()}>
+                            <td className={`py-3.5 px-4 ${showProductsCol ? "min-w-[220px] max-w-[270px]" : "min-w-[270px] max-w-[330px]"} ${cellBorder}`} onClick={(e) => e.stopPropagation()}>
                               {(() => {
                                 const currentInput = (taskNamesMap[key] ?? "").trim();
                                 const originalName = (task.taskName || "").trim();
@@ -3841,7 +4121,7 @@ export default function HomePage() {
                                 const isDirtyRename = !!thUrl && !!currentInput && currentInput !== originalName;
 
                                 return (
-                                  <div className="flex flex-col gap-1.5">
+                                  <div className="flex flex-col gap-1.5 min-w-0">
                                     <div className="relative">
                                       <input
                                         type="text"
@@ -3864,34 +4144,16 @@ export default function HomePage() {
                                       </div>
                                     )}
                                     {dragOverTaskKey === key && (
-                                      <div className="flex items-center gap-1 text-[10px] text-[#007AFF] font-semibold">
-                                        <Upload className="w-3 h-3" />
-                                        <span>ปล่อยโฟลเดอร์เพื่อใส่ชื่องานและคิวอัปโหลดแถว #{task.row}</span>
+                                      <div className="flex items-center gap-1 text-[10px] text-[#007AFF] font-semibold truncate">
+                                        <Upload className="w-3 h-3 shrink-0" />
+                                        <span className="truncate">ปล่อยโฟลเดอร์ลงแถว #{task.row}</span>
                                       </div>
                                     )}
-                                    {uploadQueueMap[key] && (
-                                      <TaskUploadQueueBadge
-                                        queue={uploadQueueMap[key]}
-                                        hasBothLinks={hasBothFolderLinks(task)}
-                                        isUploading={isUploadingFiles}
+                                    {taskQueue && (
+                                      <TaskUploadQueuePill
+                                        queue={taskQueue}
                                         onToggleExpand={() => handleToggleQueueExpand(key)}
                                         onClearQueue={() => handleClearTaskQueue(key)}
-                                        onToggleFileEnabled={(fileId) =>
-                                          handleToggleQueueFileEnabled(key, fileId)
-                                        }
-                                        onToggleFileTarget={(fileId) =>
-                                          handleToggleQueueFileTarget(key, fileId)
-                                        }
-                                        onAddSharedPsdClones={() => handleAddSharedPsdClones(key)}
-                                        onConfirmUploadToExisting={() =>
-                                          handleConfirmUploadToExisting(key)
-                                        }
-                                        onUploadExistingNow={() =>
-                                          void handleUploadExistingTaskFiles(task, false)
-                                        }
-                                        onRetryFailed={() =>
-                                          void handleUploadExistingTaskFiles(task, true)
-                                        }
                                       />
                                     )}
                                   </div>
@@ -4069,6 +4331,50 @@ export default function HomePage() {
                               })()}
                             </td>
                           </tr>
+                          {taskQueue && isDetailOpen && (
+                            <TaskUploadQueueDetailRow
+                              colSpan={totalTableCols}
+                              isLastRow={isLastRow}
+                              queue={taskQueue}
+                              driveFiles={driveFilesMap[key]}
+                              hasBothLinks={hasBothFolderLinks(task)}
+                              isUploading={isUploadingFiles}
+                              onDragOver={(e) => handleRowDragOver(e, key)}
+                              onDragLeave={(e) => handleRowDragLeave(e, key)}
+                              onDrop={(e) => void handleRowDrop(e, task, dateTasks)}
+                              onToggleExpand={() => handleToggleQueueExpand(key)}
+                              onClearQueue={() => handleClearTaskQueue(key)}
+                              onToggleFileEnabled={(fileId) =>
+                                handleToggleQueueFileEnabled(key, fileId)
+                              }
+                              onToggleFileTarget={(fileId) =>
+                                handleToggleQueueFileTarget(key, fileId)
+                              }
+                              onMoveFileToTarget={(fileId, target) =>
+                                handleMoveQueueFileToTarget(key, fileId, target)
+                              }
+                              onDropFilesToTarget={(files, target) =>
+                                handleAddLooseFilesToTarget(task, files, target)
+                              }
+                              onAddSharedPsdClones={() => handleAddSharedPsdClones(key)}
+                              onChangeConflictMode={(mode) =>
+                                handleChangeConflictMode(key, mode)
+                              }
+                              onRefreshDriveFiles={() =>
+                                fetchExistingDriveFilesForTask(task)
+                              }
+                              onConfirmUploadToExisting={() =>
+                                handleConfirmUploadToExisting(key)
+                              }
+                              onUploadExistingNow={() =>
+                                void handleUploadExistingTaskFiles(task, false)
+                              }
+                              onRetryFailed={() =>
+                                void handleUploadExistingTaskFiles(task, true)
+                              }
+                            />
+                          )}
+                          </React.Fragment>
                         );
                       })}
                     </tbody>
@@ -4081,26 +4387,58 @@ export default function HomePage() {
         )}
       </main>
 
-      {/* Toast แจ้งผลการลากวางโฟลเดอร์ */}
+      {/* Toast แจ้งผลการลากวางโฟลเดอร์ / แจ้งเตือนไฟล์ชื่อซ้ำ */}
       {dropFeedbackToast && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] px-4 py-2.5 rounded-full bg-white/95 shadow-lg border border-black/[0.08] backdrop-blur-xl text-xs font-semibold flex items-center gap-2">
+        <div className="fixed top-0 inset-x-0 z-[60] flex justify-center pt-5 px-4 pointer-events-none">
           <div
-            className={`w-2 h-2 rounded-full shrink-0 ${
+            key={dropFeedbackToast.id}
+            onMouseEnter={() => setIsToastHovered(true)}
+            onMouseLeave={() => setIsToastHovered(false)}
+            className={`pointer-events-auto relative overflow-hidden max-w-[92vw] px-4 py-2.5 rounded-2xl shadow-xl border backdrop-blur-xl text-xs font-semibold flex items-center gap-2 animate-toast-slide-down ${
               dropFeedbackToast.type === "error"
-                ? "bg-[#FF3B30]"
+                ? "bg-[#FFF5F5]/95 border-[#FF3B30]/45 text-[#D70015]"
                 : dropFeedbackToast.type === "warning"
-                ? "bg-[#FF9500]"
-                : "bg-[#34C759]"
+                ? "bg-[#FFFBF2]/95 border-[#FF9500]/40 text-[#9A5B00]"
+                : "bg-white/95 border-black/[0.08] text-[#1C1C1E]"
             }`}
-          />
-          <span className="text-[#1C1C1E]">{dropFeedbackToast.message}</span>
-          <button
-            type="button"
-            onClick={() => setDropFeedbackToast(null)}
-            className="ml-1 text-[#8E8E93] hover:text-[#1C1C1E] cursor-pointer"
           >
-            <X className="w-3.5 h-3.5" />
-          </button>
+            {dropFeedbackToast.type === "error" ? (
+              <AlertCircle className="w-4 h-4 text-[#FF3B30] shrink-0" />
+            ) : (
+              <div
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  dropFeedbackToast.type === "warning" ? "bg-[#FF9500]" : "bg-[#34C759]"
+                }`}
+              />
+            )}
+            <span className="truncate">{dropFeedbackToast.message}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setIsToastHovered(false);
+                setDropFeedbackToast(null);
+              }}
+              className="ml-1 opacity-65 hover:opacity-100 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+            <div
+              style={{ animationPlayState: isToastHovered ? "paused" : "running" }}
+              onAnimationEnd={(e) => {
+                if (e.animationName === "toast-countdown") {
+                  setIsToastHovered(false);
+                  setDropFeedbackToast(null);
+                }
+              }}
+              className={`absolute bottom-0 left-0 right-0 h-[2.5px] animate-toast-countdown ${
+                dropFeedbackToast.type === "error"
+                  ? "bg-[#FF3B30]"
+                  : dropFeedbackToast.type === "warning"
+                  ? "bg-[#FF9500]"
+                  : "bg-[#34C759]"
+              }`}
+            />
+          </div>
         </div>
       )}
 
@@ -4168,6 +4506,11 @@ export default function HomePage() {
               );
             }, 0);
 
+            const duplicateSelectedRowsCount = selectedTaskKeys.filter((key) => {
+              const q = uploadQueueMap[key];
+              return Boolean(q && findDuplicateEnabledUploadNames(q.items).length > 0);
+            }).length;
+
             return (
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
                 <div className="flex items-center justify-between sm:justify-start gap-2.5 shrink-0">
@@ -4219,9 +4562,20 @@ export default function HomePage() {
                   <button
                     onClick={handleSyncFolders}
                     disabled={selectedTaskKeys.length === 0}
-                    className="flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#007AFF] hover:bg-[#0066D6] active:scale-[0.98] rounded-full shadow-[0_4px_16px_rgba(0,122,255,0.4)] disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer"
+                    className={`flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white active:scale-[0.98] rounded-full disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer ${
+                      duplicateSelectedRowsCount > 0
+                        ? "bg-[#FF3B30] hover:bg-[#E02E24] shadow-[0_4px_16px_rgba(255,59,48,0.4)]"
+                        : "bg-[#007AFF] hover:bg-[#0066D6] shadow-[0_4px_16px_rgba(0,122,255,0.4)]"
+                    }`}
                   >
-                    {queuedSelectedFileCount > 0 ? (
+                    {duplicateSelectedRowsCount > 0 ? (
+                      <>
+                        <AlertCircle className="w-3.5 h-3.5 text-white shrink-0" />
+                        <span>
+                          พบไฟล์ชื่อซ้ำ ({duplicateSelectedRowsCount} งาน) — กรุณาเลือก 1 ไฟล์
+                        </span>
+                      </>
+                    ) : queuedSelectedFileCount > 0 ? (
                       <>
                         <Upload className="w-3.5 h-3.5 text-white shrink-0" />
                         <span>

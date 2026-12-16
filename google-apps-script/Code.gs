@@ -3805,7 +3805,7 @@ function getHeaderCaseInsensitive(headersObj, targetName) {
 /**
  * แปลข้อความ Error จาก Google Drive API เป็นภาษาไทยที่เข้าใจง่าย
  */
-function translateDriveUploadSessionError(statusCode, bodyText) {
+function translateDriveUploadSessionError(statusCode, bodyText, isPatch) {
   let rawMessage = "";
   let reason = "";
   try {
@@ -3822,6 +3822,9 @@ function translateDriveUploadSessionError(statusCode, bodyText) {
   if (combined.includes("storagequotaexceeded") || combined.includes("quota")) {
     return "พื้นที่ Google Drive ของบัญชีที่ Deploy Apps Script เต็มแล้ว";
   }
+  if (isPatch && (statusCode === 403 || combined.includes("insufficient"))) {
+    return "ไม่มีสิทธิ์แก้ไขทับไฟล์เดิมใน Drive (ไฟล์นี้อาจเป็นของบัญชีอื่น) — ลองสลับเป็นโหมด 'แยกไฟล์ (_V2)' แทน";
+  }
   if (statusCode === 403 || statusCode === 404 || combined.includes("notfound") || combined.includes("insufficient")) {
     return "ไม่มีสิทธิ์เข้าถึงหรือหาโฟลเดอร์ปลายทางไม่พบ";
   }
@@ -3835,8 +3838,141 @@ function translateDriveUploadSessionError(statusCode, bodyText) {
 }
 
 /**
+ * ดึงรายชื่อไฟล์ที่มีอยู่แล้วในโฟลเดอร์ Google Drive (TH & INTER) พร้อมจำนวน Revision (V.1, V.2, ...)
+ */
+function listFolderFilesBatch(payload) {
+  const folders = Array.isArray(payload && payload.folders) ? payload.folders : [];
+  if (folders.length === 0) {
+    return {
+      success: false,
+      error: "ไม่มีรายการโฟลเดอร์สำหรับตรวจสอบไฟล์",
+      message: "ไม่มีรายการโฟลเดอร์สำหรับตรวจสอบไฟล์",
+    };
+  }
+
+  const token = getFastOAuthToken();
+  const out = {};
+  const listRequests = [];
+  const listMeta = [];
+
+  for (let i = 0; i < folders.length; i++) {
+    const item = folders[i] || {};
+    const key = String(item.key || `folder_${i}`);
+    const folderId = extractFolderId(String(item.folderId || item.folderUrl || ""));
+    if (!folderId) {
+      out[key] = { folderId: "", files: [], error: "Folder ID ไม่ถูกต้อง" };
+      continue;
+    }
+
+    const q = `'${folderId}' in parents and trashed=false`;
+    const url =
+      "https://www.googleapis.com/drive/v3/files?q=" +
+      encodeURIComponent(q) +
+      "&fields=" +
+      encodeURIComponent("files(id,name,size,modifiedTime,mimeType,capabilities(canEdit))") +
+      "&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true";
+
+    listRequests.push({
+      url: url,
+      method: "get",
+      headers: { Authorization: "Bearer " + token },
+      muteHttpExceptions: true,
+    });
+    listMeta.push({ key: key, folderId: folderId });
+  }
+
+  const revisionRequests = [];
+  const revisionMeta = [];
+
+  if (listRequests.length > 0) {
+    const listResponses = UrlFetchApp.fetchAll(listRequests);
+    for (let r = 0; r < listResponses.length; r++) {
+      const meta = listMeta[r];
+      const res = listResponses[r];
+      const statusCode = res.getResponseCode();
+      const bodyText = res.getContentText ? res.getContentText() : "";
+
+      if (statusCode < 200 || statusCode >= 300) {
+        out[meta.key] = {
+          folderId: meta.folderId,
+          files: [],
+          error: translateDriveUploadSessionError(statusCode, bodyText, false),
+        };
+        continue;
+      }
+
+      let parsed = {};
+      try {
+        parsed = JSON.parse(bodyText || "{}");
+      } catch (e) {}
+
+      const rawFiles = Array.isArray(parsed.files) ? parsed.files : [];
+      const cleanFiles = [];
+      for (let f = 0; f < rawFiles.length; f++) {
+        const rf = rawFiles[f];
+        if (!rf || rf.mimeType === "application/vnd.google-apps.folder") continue;
+        const fileObj = {
+          id: String(rf.id || ""),
+          name: String(rf.name || ""),
+          size: parseInt(rf.size, 10) || 0,
+          modifiedTime: String(rf.modifiedTime || ""),
+          mimeType: String(rf.mimeType || ""),
+          canEdit: Boolean(rf.capabilities && rf.capabilities.canEdit !== false),
+          versionCount: 1,
+        };
+        cleanFiles.push(fileObj);
+
+        // ดึงจำนวน Revision แบบขนาน (จำกัดไม่เกิน 30 ไฟล์ต่อโฟลเดอร์เพื่อความเร็ว)
+        if (fileObj.id && cleanFiles.length <= 30) {
+          revisionRequests.push({
+            url:
+              "https://www.googleapis.com/drive/v3/files/" +
+              encodeURIComponent(fileObj.id) +
+              "/revisions?fields=revisions(id)&pageSize=100",
+            method: "get",
+            headers: { Authorization: "Bearer " + token },
+            muteHttpExceptions: true,
+          });
+          revisionMeta.push(fileObj);
+        }
+      }
+
+      out[meta.key] = {
+        folderId: meta.folderId,
+        files: cleanFiles,
+        error: "",
+      };
+    }
+  }
+
+  if (revisionRequests.length > 0) {
+    try {
+      const revResponses = UrlFetchApp.fetchAll(revisionRequests);
+      for (let i = 0; i < revResponses.length; i++) {
+        const res = revResponses[i];
+        if (res.getResponseCode() >= 200 && res.getResponseCode() < 300) {
+          try {
+            const parsed = JSON.parse(res.getContentText() || "{}");
+            if (Array.isArray(parsed.revisions) && parsed.revisions.length > 0) {
+              revisionMeta[i].versionCount = parsed.revisions.length;
+            }
+          } catch (e) {}
+        }
+      }
+    } catch (eRev) {
+      Logger.log("[listFolderFilesBatch] revision fetch fallback: " + eRev.message);
+    }
+  }
+
+  return {
+    success: true,
+    folders: out,
+  };
+}
+
+/**
  * สร้าง Google Drive Resumable Upload Session URL แบบขนาน (UrlFetchApp.fetchAll)
- * เพื่อให้ Browser อัปโหลดไฟล์ขนาดใหญ่ (.psd/.psb/วิดีโอ) ตรงเข้า Google Drive โดยไม่ผ่าน Vercel
+ * รองรับทั้งการอัปไฟล์ใหม่ (POST) และการอัปทับไฟล์เดิมเป็น Revision ใหม่ V.2/V.3/V.4 (PATCH)
  */
 function createUploadSessionsBatch(payload) {
   const files = Array.isArray(payload && payload.files) ? payload.files : [];
@@ -3850,7 +3986,7 @@ function createUploadSessionsBatch(payload) {
 
   const origin = payload && typeof payload.origin === "string" ? payload.origin.trim() : "";
   const token = getFastOAuthToken();
-  const uploadEndpoint = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true";
+  const createEndpoint = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true";
 
   const results = new Array(files.length);
   const fetchRequests = [];
@@ -3860,11 +3996,13 @@ function createUploadSessionsBatch(payload) {
     const item = files[i] || {};
     const clientId = String(item.clientId || `file_${i}`);
     const folderId = extractFolderId(String(item.folderId || item.folderUrl || ""));
+    const replaceFileId = extractFolderId(String(item.replaceFileId || ""));
+    const isPatch = Boolean(replaceFileId);
     const fileName = String(item.fileName || "").trim();
     const mimeType = String(item.mimeType || "application/octet-stream").trim() || "application/octet-stream";
     const fileSize = Math.max(0, parseInt(item.fileSize, 10) || 0);
 
-    if (!folderId) {
+    if (!isPatch && !folderId) {
       results[i] = {
         clientId: clientId,
         success: false,
@@ -3895,18 +4033,26 @@ function createUploadSessionsBatch(payload) {
       reqHeaders["Origin"] = origin;
     }
 
+    const endpoint = isPatch
+      ? "https://www.googleapis.com/upload/drive/v3/files/" +
+        encodeURIComponent(replaceFileId) +
+        "?uploadType=resumable&supportsAllDrives=true"
+      : createEndpoint;
+
+    // PATCH ห้ามส่งฟิลด์ parents ใน payload (Drive API v3 ไม่อนุญาต)
+    const metadataPayload = isPatch
+      ? { name: fileName }
+      : { name: fileName, parents: [folderId] };
+
     fetchRequests.push({
-      url: uploadEndpoint,
-      method: "post",
+      url: endpoint,
+      method: isPatch ? "patch" : "post",
       contentType: "application/json; charset=UTF-8",
       headers: reqHeaders,
-      payload: JSON.stringify({
-        name: fileName,
-        parents: [folderId],
-      }),
+      payload: JSON.stringify(metadataPayload),
       muteHttpExceptions: true,
     });
-    fetchIndices.push({ index: i, clientId: clientId });
+    fetchIndices.push({ index: i, clientId: clientId, isPatch: isPatch });
   }
 
   if (fetchRequests.length > 0) {
@@ -3934,7 +4080,7 @@ function createUploadSessionsBatch(payload) {
           success: false,
           sessionUri: "",
           corsOriginEchoed: corsOriginEchoed,
-          error: translateDriveUploadSessionError(statusCode, bodyText),
+          error: translateDriveUploadSessionError(statusCode, bodyText, meta.isPatch),
         };
       }
     }
@@ -3954,6 +4100,8 @@ function doPost(e) {
     let data;
     if (action === "createFolders") {
       data = createFoldersAndSyncBatch(postData);
+    } else if (action === "listFolderFiles") {
+      data = listFolderFilesBatch(postData);
     } else if (action === "createUploadSessions") {
       data = createUploadSessionsBatch(postData);
     } else if (action === "updateProducts") {

@@ -36,3 +36,33 @@ nextjs-portal,
 #__next-build-watcher {
   display: none !important;
 }
+
+@keyframes toast-slide-down {
+  0% {
+    transform: translateY(-96px);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes toast-countdown {
+  0% {
+    transform: scaleX(1);
+  }
+  100% {
+    transform: scaleX(0);
+  }
+}
+
+.animate-toast-slide-down {
+  animation: toast-slide-down 420ms linear both;
+  will-change: transform;
+}
+
+.animate-toast-countdown {
+  transform-origin: left center;
+  animation: toast-countdown 4500ms linear forwards;
+}
