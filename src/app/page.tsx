@@ -74,10 +74,13 @@ import {
   UploadTargetSide,
 } from "@/lib/folderUpload";
 import {
-  DriveUploadError,
-  runWithConcurrency,
-  uploadFileToDriveSession,
-} from "@/lib/driveResumableUpload";
+  DriveUploadPool,
+  EMPTY_UPLOAD_POOL_SNAPSHOT,
+  formatEtaSeconds,
+  formatUploadSpeed,
+  PoolUploadJobInput,
+  UploadPoolSnapshot,
+} from "@/lib/driveUploadManager";
 
 interface Task {
   sheetName: string;
@@ -579,13 +582,9 @@ export default function HomePage() {
   const driveFilesMapRef = useRef<Record<string, TaskDriveFilesState>>({});
   const [dragOverTaskKey, setDragOverTaskKey] = useState<string | null>(null);
   const [dragOverDateSheet, setDragOverDateSheet] = useState<string | null>(null);
-  const [isUploadingFiles, setIsUploadingFiles] = useState<boolean>(false);
-  const [uploadBannerProgress, setUploadBannerProgress] = useState<{
-    completed: number;
-    total: number;
-    currentFileName?: string;
-    percent: number;
-  } | null>(null);
+  const [uploadPoolSnapshot, setUploadPoolSnapshot] = useState<UploadPoolSnapshot>(
+    EMPTY_UPLOAD_POOL_SNAPSHOT
+  );
   const [folderMatchDialog, setFolderMatchDialog] = useState<{
     dateSheet: string;
     dateTasks: FolderMatchTaskOption[];
@@ -600,7 +599,11 @@ export default function HomePage() {
   } | null>(null);
   const [isToastHovered, setIsToastHovered] = useState<boolean>(false);
   const toastIdSeqRef = useRef<number>(0);
-  const uploadAbortControllerRef = useRef<AbortController | null>(null);
+  const uploadPoolRef = useRef<DriveUploadPool | null>(null);
+  const pendingProgressPatchesRef = useRef<
+    Map<string, { taskKey: string; uploadedBytes: number; progress: number }>
+  >(new Map());
+  const progressFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     uploadQueueMapRef.current = uploadQueueMap;
@@ -627,35 +630,30 @@ export default function HomePage() {
 
   // เตือนก่อนปิดแท็บขณะกำลังอัปโหลดไฟล์ขนาดใหญ่
   useEffect(() => {
-    if (!isUploadingFiles) return;
+    if (!uploadPoolSnapshot.isActive) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [isUploadingFiles]);
+  }, [uploadPoolSnapshot.isActive]);
 
-  // ดักจับปุ่ม Esc เพื่อกดยกเลิกขณะกำลังสร้างโฟลเดอร์ / อัปโหลดไฟล์ หรือปิด Modal จับคู่โฟลเดอร์
+  // ดักจับปุ่ม Esc เพื่อปิด Modal / Dropdown หรือยกเลิกขณะกำลังสร้างโฟลเดอร์ (ไม่ตัดการอัปโหลดไฟล์พื้นหลัง)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (isSyncing) {
-        handleCancelSync();
-      } else if (isUploadingFiles) {
-        if (uploadAbortControllerRef.current) {
-          uploadAbortControllerRef.current.abort();
-          uploadAbortControllerRef.current = null;
-        }
-        setIsUploadingFiles(false);
-        setUploadBannerProgress(null);
-      } else if (folderMatchDialog) {
+      if (folderMatchDialog) {
         setFolderMatchDialog(null);
+      } else if (isDateDropdownOpen) {
+        setIsDateDropdownOpen(false);
+      } else if (isSyncing) {
+        handleCancelSync();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isSyncing, isUploadingFiles, folderMatchDialog]);
+  }, [isSyncing, isDateDropdownOpen, folderMatchDialog]);
 
   useEffect(() => {
     const savedTimers = savedBadgeTimersRef.current;
@@ -663,8 +661,12 @@ export default function HomePage() {
       if (syncAbortControllerRef.current) {
         syncAbortControllerRef.current.abort();
       }
-      if (uploadAbortControllerRef.current) {
-        uploadAbortControllerRef.current.abort();
+      if (uploadPoolRef.current) {
+        uploadPoolRef.current.cancelAll();
+      }
+      if (progressFlushTimerRef.current) {
+        clearTimeout(progressFlushTimerRef.current);
+        progressFlushTimerRef.current = null;
       }
       Object.values(savedTimers).forEach((timerId) => clearTimeout(timerId));
     };
@@ -2046,6 +2048,7 @@ export default function HomePage() {
   const applyFolderToTask = (task: Task, folder: DroppedFolderResult) => {
     const key = getTaskKey(task.sheetName, task.row);
     const hasBoth = hasBothFolderLinks(task);
+    uploadPoolRef.current?.cancelTask(key);
 
     if (!hasBoth) {
       setTaskNamesMap((prev) => ({
@@ -2123,6 +2126,7 @@ export default function HomePage() {
   };
 
   const handleClearTaskQueue = (key: string) => {
+    uploadPoolRef.current?.cancelTask(key);
     setUploadQueueMap((prev) => {
       if (!prev[key]) return prev;
       const next = { ...prev };
@@ -2261,13 +2265,12 @@ export default function HomePage() {
     });
   };
 
-  const handleCancelUpload = () => {
-    if (uploadAbortControllerRef.current) {
-      uploadAbortControllerRef.current.abort();
-      uploadAbortControllerRef.current = null;
-    }
-    setIsUploadingFiles(false);
-    setUploadBannerProgress(null);
+  const handleCancelTaskUpload = (taskKey: string) => {
+    uploadPoolRef.current?.cancelTask(taskKey);
+  };
+
+  const handleCancelAllUploads = () => {
+    uploadPoolRef.current?.cancelAll();
   };
 
   const handleDateHeaderDragOver = (
@@ -2462,29 +2465,181 @@ export default function HomePage() {
     }
   };
 
-  const uploadFilesForTargets = async (
+  const patchQueueFileState = (
+    taskKey: string,
+    fileId: string,
+    patch: Partial<QueuedUploadFile>
+  ) => {
+    setUploadQueueMap((prev) => {
+      const cur = prev[taskKey];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [taskKey]: {
+          ...cur,
+          items: cur.items.map((it) => (it.id === fileId ? { ...it, ...patch } : it)),
+        },
+      };
+    });
+  };
+
+  const scheduleProgressFlush = () => {
+    if (progressFlushTimerRef.current) return;
+    progressFlushTimerRef.current = setTimeout(() => {
+      progressFlushTimerRef.current = null;
+      const pending = pendingProgressPatchesRef.current;
+      if (pending.size === 0) return;
+
+      const byTask = new Map<
+        string,
+        Map<string, { uploadedBytes: number; progress: number }>
+      >();
+      pending.forEach((patch, fileId) => {
+        let taskMap = byTask.get(patch.taskKey);
+        if (!taskMap) {
+          taskMap = new Map();
+          byTask.set(patch.taskKey, taskMap);
+        }
+        taskMap.set(fileId, {
+          uploadedBytes: patch.uploadedBytes,
+          progress: patch.progress,
+        });
+      });
+      pending.clear();
+
+      setUploadQueueMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        byTask.forEach((filePatches, taskKey) => {
+          const cur = next[taskKey];
+          if (!cur) return;
+          let taskChanged = false;
+          const nextItems = cur.items.map((it) => {
+            const fp = filePatches.get(it.id);
+            if (!fp || it.status !== "uploading") return it;
+            taskChanged = true;
+            return {
+              ...it,
+              uploadedBytes: fp.uploadedBytes,
+              progress: fp.progress,
+            };
+          });
+          if (taskChanged) {
+            next[taskKey] = { ...cur, items: nextItems };
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
+    }, 120);
+  };
+
+  const getUploadPool = (): DriveUploadPool => {
+    if (!uploadPoolRef.current) {
+      uploadPoolRef.current = new DriveUploadPool({
+        onSnapshot: (snap) => {
+          setUploadPoolSnapshot(snap);
+        },
+        onFileQueued: (taskKey, fileId) => {
+          pendingProgressPatchesRef.current.delete(fileId);
+          patchQueueFileState(taskKey, fileId, {
+            status: "queued",
+            error: undefined,
+            uploadedBytes: 0,
+            progress: 0,
+          });
+        },
+        onFileStart: (taskKey, fileId) => {
+          pendingProgressPatchesRef.current.delete(fileId);
+          patchQueueFileState(taskKey, fileId, {
+            status: "uploading",
+            error: undefined,
+            uploadedBytes: 0,
+            progress: 0,
+          });
+        },
+        onFileProgress: (taskKey, fileId, uploadedBytes, totalBytes) => {
+          const pct =
+            totalBytes > 0
+              ? Math.min(100, Math.round((uploadedBytes / totalBytes) * 100))
+              : 100;
+          pendingProgressPatchesRef.current.set(fileId, {
+            taskKey,
+            uploadedBytes,
+            progress: pct,
+          });
+          scheduleProgressFlush();
+        },
+        onFileDone: (taskKey, fileId, size) => {
+          pendingProgressPatchesRef.current.delete(fileId);
+          patchQueueFileState(taskKey, fileId, {
+            status: "done",
+            uploadedBytes: size,
+            progress: 100,
+            error: undefined,
+          });
+        },
+        onFileError: (taskKey, fileId, error) => {
+          pendingProgressPatchesRef.current.delete(fileId);
+          patchQueueFileState(taskKey, fileId, {
+            status: "error",
+            error,
+          });
+        },
+        onFileAborted: (taskKey, fileId) => {
+          pendingProgressPatchesRef.current.delete(fileId);
+          patchQueueFileState(taskKey, fileId, {
+            status: "pending",
+            uploadedBytes: 0,
+            progress: 0,
+            error: undefined,
+          });
+        },
+        onTaskSettled: (summary) => {
+          if (summary.succeeded > 0 && (summary.thFolderId || summary.interFolderId)) {
+            void fetchExistingDriveFilesByIds(
+              summary.taskKey,
+              summary.thFolderId,
+              summary.interFolderId
+            );
+          }
+        },
+        onPoolIdle: (summary) => {
+          if (summary.total <= 0) return;
+          if (summary.failed === 0 && summary.aborted === 0) {
+            const elapsedSec = Math.max(1, Math.round(summary.durationMs / 1000));
+            showDropToast(
+              "info",
+              `อัปโหลดเสร็จครบทุกงานแล้ว ${summary.succeeded}/${summary.total} ไฟล์ (${formatEtaSeconds(elapsedSec)})`
+            );
+          } else if (summary.aborted > 0 && summary.failed === 0) {
+            showDropToast(
+              "warning",
+              `หยุดการอัปโหลดแล้ว (สำเร็จไปแล้ว ${summary.succeeded} ไฟล์)`
+            );
+          } else {
+            showDropToast(
+              "error",
+              summary.corsSuspected
+                ? `อัปโหลดสำเร็จ ${summary.succeeded} · ล้มเหลว ${summary.failed} ไฟล์ (อาจติด CORS จาก Apps Script Resumable Session)`
+                : `อัปโหลดเสร็จสิ้น: สำเร็จ ${summary.succeeded} · ล้มเหลว ${summary.failed} ไฟล์`
+            );
+          }
+        },
+      });
+    }
+    return uploadPoolRef.current;
+  };
+
+  const enqueueTargetsForUpload = (
     targets: Array<{
       taskKey: string;
       thFolderId: string;
       interFolderId: string;
       onlyFailed?: boolean;
     }>
-  ): Promise<{
-    succeeded: number;
-    failed: number;
-    total: number;
-    aborted: boolean;
-    corsSuspected: boolean;
-  }> => {
-    interface UploadJob {
-      taskKey: string;
-      item: QueuedUploadFile;
-      folderId: string;
-      effectiveFileName: string;
-      replaceFileId?: string;
-    }
-
-    const jobs: UploadJob[] = [];
+  ): { enqueuedCount: number; missingFolderCount: number } => {
+    const jobs: PoolUploadJobInput[] = [];
     const missingFolderFailures: Array<{ taskKey: string; fileId: string; error: string }> = [];
 
     for (const target of targets) {
@@ -2533,10 +2688,15 @@ export default function HomePage() {
 
         jobs.push({
           taskKey: target.taskKey,
-          item,
+          fileId: item.id,
+          file: item.file,
+          fileName: effectiveFileName,
+          mimeType: item.mimeType,
+          size: item.size,
           folderId,
-          effectiveFileName,
           replaceFileId,
+          thFolderId: target.thFolderId,
+          interFolderId: target.interFolderId,
         });
       }
     }
@@ -2559,265 +2719,14 @@ export default function HomePage() {
       });
     }
 
-    if (jobs.length === 0) {
-      return {
-        succeeded: 0,
-        failed: missingFolderFailures.length,
-        total: missingFolderFailures.length,
-        aborted: false,
-        corsSuspected: false,
-      };
-    }
-
-    const controller = new AbortController();
-    uploadAbortControllerRef.current = controller;
-    setIsUploadingFiles(true);
-
-    const totalFiles = jobs.length;
-    const totalBytesAll = jobs.reduce((sum, j) => sum + j.item.size, 0);
-    const bytesByFileId = new Map<string, number>();
-    jobs.forEach((j) => bytesByFileId.set(j.item.id, 0));
-
-    let completedCount = 0;
-    let succeededCount = 0;
-    let failedCount = missingFolderFailures.length;
-    let aborted = false;
-    let corsSuspected = false;
-
-    const updateFileState = (
-      taskKey: string,
-      fileId: string,
-      patch: Partial<QueuedUploadFile>
-    ) => {
-      setUploadQueueMap((prev) => {
-        const cur = prev[taskKey];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [taskKey]: {
-            ...cur,
-            items: cur.items.map((it) => (it.id === fileId ? { ...it, ...patch } : it)),
-          },
-        };
-      });
-    };
-
-    const refreshBannerProgress = (currentFileName?: string) => {
-      let sumUploaded = 0;
-      bytesByFileId.forEach((v) => {
-        sumUploaded += v;
-      });
-      const percent =
-        totalBytesAll > 0
-          ? Math.min(100, Math.round((sumUploaded / totalBytesAll) * 100))
-          : Math.round((completedCount / totalFiles) * 100);
-      setUploadBannerProgress({
-        completed: completedCount,
-        total: totalFiles,
-        currentFileName,
-        percent,
-      });
-    };
-
-    refreshBannerProgress(jobs[0]?.item.uploadName);
-
-    try {
-      // Step 1: Request Drive Resumable Upload Session URLs in batches of up to 50 files
-      const SESSION_BATCH_SIZE = 50;
-      const sessionMap = new Map<
-        string,
-        { success: boolean; sessionUri?: string; corsOriginEchoed?: string; error?: string }
-      >();
-
-      for (let i = 0; i < jobs.length; i += SESSION_BATCH_SIZE) {
-        if (controller.signal.aborted) {
-          aborted = true;
-          break;
-        }
-        const slice = jobs.slice(i, i + SESSION_BATCH_SIZE);
-        const sessionRes = await fetch("/api/upload-sessions", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            origin: typeof window !== "undefined" ? window.location.origin : undefined,
-            files: slice.map((j) => ({
-              clientId: j.item.id,
-              folderId: j.folderId,
-              fileName: j.effectiveFileName,
-              mimeType: j.item.mimeType,
-              fileSize: j.item.size,
-              ...(j.replaceFileId ? { replaceFileId: j.replaceFileId } : {}),
-            })),
-          }),
-          signal: controller.signal,
-        });
-
-        const sessionData = (await sessionRes.json()) as {
-          success?: boolean;
-          message?: string;
-          error?: string;
-          sessions?: Array<{
-            clientId: string;
-            success: boolean;
-            sessionUri?: string;
-            corsOriginEchoed?: string;
-            error?: string;
-          }>;
-        };
-
-        if (!sessionData.success || !Array.isArray(sessionData.sessions)) {
-          const errMsg =
-            sessionData.message ||
-            sessionData.error ||
-            "ไม่สามารถสร้าง Upload Session กับ Google Drive ได้";
-          slice.forEach((j) => {
-            failedCount += 1;
-            completedCount += 1;
-            updateFileState(j.taskKey, j.item.id, { status: "error", error: errMsg });
-          });
-          continue;
-        }
-
-        sessionData.sessions.forEach((s) => {
-          sessionMap.set(s.clientId, s);
-        });
-      }
-
-      // Step 2: Upload files directly from browser to Google Drive with concurrency = 2
-      const readyJobs: Array<{ job: UploadJob; sessionUri: string }> = [];
-      for (const job of jobs) {
-        const sess = sessionMap.get(job.item.id);
-        if (!sess || !sess.success || !sess.sessionUri) {
-          if (sess) {
-            failedCount += 1;
-            completedCount += 1;
-            updateFileState(job.taskKey, job.item.id, {
-              status: "error",
-              error: sess.error || "ไม่ได้รับ Upload Session URL จาก Google Drive",
-            });
-          }
-          continue;
-        }
-        readyJobs.push({ job, sessionUri: sess.sessionUri });
-      }
-
-      const lastUiUpdateByFile = new Map<string, number>();
-
-      await runWithConcurrency(
-        readyJobs,
-        2,
-        async ({ job, sessionUri }) => {
-          if (controller.signal.aborted) {
-            aborted = true;
-            return;
-          }
-
-          updateFileState(job.taskKey, job.item.id, {
-            status: "uploading",
-            error: undefined,
-            progress: 0,
-            uploadedBytes: 0,
-          });
-          refreshBannerProgress(job.item.uploadName);
-
-          try {
-            await uploadFileToDriveSession({
-              file: job.item.file,
-              sessionUri,
-              mimeType: job.item.mimeType,
-              signal: controller.signal,
-              onProgress: (uploadedBytes, totalBytes) => {
-                bytesByFileId.set(job.item.id, uploadedBytes);
-                const now = Date.now();
-                const last = lastUiUpdateByFile.get(job.item.id) || 0;
-                if (now - last >= 100 || uploadedBytes >= totalBytes) {
-                  lastUiUpdateByFile.set(job.item.id, now);
-                  const pct =
-                    totalBytes > 0
-                      ? Math.min(100, Math.round((uploadedBytes / totalBytes) * 100))
-                      : 100;
-                  updateFileState(job.taskKey, job.item.id, {
-                    uploadedBytes,
-                    progress: pct,
-                  });
-                  refreshBannerProgress(job.item.uploadName);
-                }
-              },
-            });
-
-            bytesByFileId.set(job.item.id, job.item.size);
-            succeededCount += 1;
-            completedCount += 1;
-            updateFileState(job.taskKey, job.item.id, {
-              status: "done",
-              uploadedBytes: job.item.size,
-              progress: 100,
-              error: undefined,
-            });
-            refreshBannerProgress(job.item.uploadName);
-          } catch (err) {
-            if (err instanceof DriveUploadError && err.code === "ABORTED") {
-              aborted = true;
-              updateFileState(job.taskKey, job.item.id, {
-                status: "pending",
-                error: undefined,
-              });
-              return;
-            }
-
-            if (err instanceof DriveUploadError && err.code === "CORS_OR_NETWORK") {
-              corsSuspected = true;
-            }
-
-            const errMsg =
-              err instanceof Error ? err.message : "เกิดข้อผิดพลาดระหว่างอัปโหลดไฟล์";
-            failedCount += 1;
-            completedCount += 1;
-            updateFileState(job.taskKey, job.item.id, {
-              status: "error",
-              error: errMsg,
-            });
-            refreshBannerProgress(job.item.uploadName);
-          }
-        },
-        controller.signal
-      );
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") {
-        aborted = true;
-      } else {
-        const errMsg =
-          err instanceof Error ? err.message : "เกิดข้อผิดพลาดในการเชื่อมต่อระบบอัปโหลด";
-        jobs.forEach((j) => {
-          updateFileState(j.taskKey, j.item.id, { status: "error", error: errMsg });
-        });
-        failedCount = jobs.length + missingFolderFailures.length;
-      }
-    } finally {
-      setIsUploadingFiles(false);
-      setUploadBannerProgress(null);
-      uploadAbortControllerRef.current = null;
-    }
-
-    // รีเฟรชรายชื่อไฟล์และเลขเวอร์ชันล่าสุดใน Drive หลังอัปโหลดสำเร็จ
-    if (succeededCount > 0) {
-      targets.forEach((t) => {
-        if (t.thFolderId || t.interFolderId) {
-          void fetchExistingDriveFilesByIds(t.taskKey, t.thFolderId, t.interFolderId);
-        }
-      });
-    }
-
+    const enqueuedCount = jobs.length > 0 ? getUploadPool().enqueue(jobs) : 0;
     return {
-      succeeded: succeededCount,
-      failed: failedCount,
-      total: jobs.length + missingFolderFailures.length,
-      aborted,
-      corsSuspected,
+      enqueuedCount,
+      missingFolderCount: missingFolderFailures.length,
     };
   };
 
-  const handleUploadExistingTaskFiles = async (task: Task, onlyFailed = false) => {
+  const handleUploadExistingTaskFiles = (task: Task, onlyFailed = false) => {
     const key = getTaskKey(task.sheetName, task.row);
     const currentQueue = uploadQueueMapRef.current[key];
     if (currentQueue) {
@@ -2842,7 +2751,7 @@ export default function HomePage() {
       linkInfo?.interUrl !== undefined ? linkInfo.interUrl : task.interFolderUrl || ""
     ).trim();
 
-    const summary = await uploadFilesForTargets([
+    const { enqueuedCount, missingFolderCount } = enqueueTargetsForUpload([
       {
         taskKey: key,
         thFolderId: extractDriveFolderId(thUrl),
@@ -2851,19 +2760,86 @@ export default function HomePage() {
       },
     ]);
 
-    if (summary.aborted) {
-      showDropToast("warning", "ยกเลิกการอัปโหลดไฟล์แล้ว");
-    } else if (summary.total > 0) {
-      if (summary.failed === 0) {
-        showDropToast("info", `อัปโหลดไฟล์แถว #${task.row} สำเร็จครบ ${summary.succeeded} ไฟล์`);
-      } else {
-        showDropToast(
-          "error",
-          summary.corsSuspected
-            ? `อัปโหลดล้มเหลว ${summary.failed}/${summary.total} ไฟล์ (อาจติด CORS จาก Apps Script Resumable Session)`
-            : `อัปโหลดแถว #${task.row}: สำเร็จ ${summary.succeeded} · ล้มเหลว ${summary.failed} ไฟล์`
-        );
-      }
+    if (enqueuedCount > 0) {
+      showDropToast(
+        "info",
+        `เพิ่ม ${enqueuedCount} ไฟล์แถว #${task.row} เข้าคิวอัปโหลดพร้อมกันแล้ว`
+      );
+    } else if (missingFolderCount > 0) {
+      showDropToast(
+        "error",
+        `แถว #${task.row} ไม่พบลิงก์โฟลเดอร์ปลายทางสำหรับ ${missingFolderCount} ไฟล์`
+      );
+    }
+  };
+
+  const handleUploadAllReadyExistingTasks = () => {
+    const candidates = tasks.filter((t) => {
+      if (!hasBothFolderLinks(t)) return false;
+      const key = getTaskKey(t.sheetName, t.row);
+      const q = uploadQueueMapRef.current[key];
+      if (!q || !q.confirmedUploadToExisting) return false;
+      return q.items.some(
+        (item) => item.enabled && (item.status === "pending" || item.status === "error")
+      );
+    });
+
+    if (candidates.length === 0) return;
+
+    const duplicateRows = candidates
+      .map((t) => {
+        const k = getTaskKey(t.sheetName, t.row);
+        const q = uploadQueueMapRef.current[k];
+        if (!q) return null;
+        const dups = findDuplicateEnabledUploadNames(q.items);
+        if (dups.length === 0) return null;
+        return { key: k, row: t.row, dups };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    if (duplicateRows.length > 0) {
+      setUploadQueueMap((prev) => {
+        const next = { ...prev };
+        duplicateRows.forEach(({ key: dupKey }) => {
+          if (next[dupKey]) {
+            next[dupKey] = { ...next[dupKey], isExpanded: true };
+          }
+        });
+        return next;
+      });
+      const detail = duplicateRows
+        .map(
+          ({ row, dups }) =>
+            `แถว #${row} (${dups.map((d) => `${d.target}: ${d.uploadName}`).join(", ")})`
+        )
+        .join(" · ");
+      showDropToast(
+        "error",
+        `มีไฟล์ชื่อซ้ำ กรุณาเลือกเพียง 1 ไฟล์ก่อนอัปโหลด: ${detail}`
+      );
+      return;
+    }
+
+    const targets = candidates.map((t) => {
+      const key = getTaskKey(t.sheetName, t.row);
+      const linkInfo = folderLinksMap[key];
+      const thUrl = (linkInfo?.thUrl !== undefined ? linkInfo.thUrl : t.uploadUrl || "").trim();
+      const interUrl = (
+        linkInfo?.interUrl !== undefined ? linkInfo.interUrl : t.interFolderUrl || ""
+      ).trim();
+      return {
+        taskKey: key,
+        thFolderId: extractDriveFolderId(thUrl),
+        interFolderId: extractDriveFolderId(interUrl),
+      };
+    });
+
+    const { enqueuedCount } = enqueueTargetsForUpload(targets);
+    if (enqueuedCount > 0) {
+      showDropToast(
+        "info",
+        `เริ่มอัปโหลดเข้าโฟลเดอร์เดิมพร้อมกัน ${candidates.length} งาน (${enqueuedCount} ไฟล์) แล้ว!`
+      );
     }
   };
 
@@ -3023,7 +2999,13 @@ export default function HomePage() {
             nextCompleted.add(key);
 
             const q = uploadQueueMapRef.current[key];
-            if (q && q.items.some((item) => item.enabled && item.status !== "done")) {
+            if (
+              q &&
+              q.items.some(
+                (item) =>
+                  item.enabled && (item.status === "pending" || item.status === "error")
+              )
+            ) {
               pendingUploadTargets.push({
                 taskKey: key,
                 thFolderId: (u.thFolderId || extractDriveFolderId(u.thFolderUrl) || "").trim(),
@@ -3086,27 +3068,17 @@ export default function HomePage() {
       syncAbortControllerRef.current = null;
     }
 
-    // ขั้นตอนที่ 2: อัปโหลดไฟล์ที่ผูกไว้เข้าโฟลเดอร์ TH & INTER อัตโนมัติทันที
+    // ขั้นตอนที่ 2: โยนไฟล์ที่ผูกไว้เข้า Pool อัปโหลดแบบขนานทันที (ไม่ล็อกหน้าจอ)
     if (pendingUploadTargets.length > 0) {
-      const uploadSummary = await uploadFilesForTargets(pendingUploadTargets);
-      if (uploadSummary.total > 0) {
-        const finalMsg = uploadSummary.aborted
-          ? `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน (ยกเลิกการอัปโหลดไฟล์กลางคัน — สำเร็จ ${uploadSummary.succeeded}/${uploadSummary.total} ไฟล์)`
-          : uploadSummary.failed === 0
-          ? `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน และอัปโหลดไฟล์ครบ ${uploadSummary.succeeded}/${uploadSummary.total} ไฟล์แล้ว!`
-          : uploadSummary.corsSuspected
-          ? `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน แต่อัปโหลดไฟล์ล้มเหลว ${uploadSummary.failed}/${uploadSummary.total} ไฟล์ (อาจติด CORS จาก Resumable Session — ตรวจสอบในแถวงาน)`
-          : `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน · อัปโหลดสำเร็จ ${uploadSummary.succeeded}/${uploadSummary.total} ไฟล์ (ล้มเหลว ${uploadSummary.failed} ไฟล์ กดลองใหม่ได้ที่แถวงาน)`;
-
-        setSyncResult((prev) => (prev ? { ...prev, message: finalMsg } : prev));
-        showDropToast(
-          uploadSummary.aborted
-            ? "warning"
-            : uploadSummary.failed === 0
-            ? "info"
-            : "error",
-          finalMsg
-        );
+      const { enqueuedCount, missingFolderCount } =
+        enqueueTargetsForUpload(pendingUploadTargets);
+      if (enqueuedCount > 0) {
+        const msg =
+          missingFolderCount > 0
+            ? `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน — เริ่มอัปโหลด ${enqueuedCount} ไฟล์พร้อมกันแล้ว (ไม่พบลิงก์ ${missingFolderCount} ไฟล์)`
+            : `สร้างโฟลเดอร์สำเร็จ ${syncedFolderCount} งาน — เริ่มอัปโหลด ${enqueuedCount} ไฟล์พร้อมกันแล้ว!`;
+        setSyncResult((prev) => (prev ? { ...prev, message: msg } : prev));
+        showDropToast("info", msg);
       }
     }
   };
@@ -4338,7 +4310,6 @@ export default function HomePage() {
                               queue={taskQueue}
                               driveFiles={driveFilesMap[key]}
                               hasBothLinks={hasBothFolderLinks(task)}
-                              isUploading={isUploadingFiles}
                               onDragOver={(e) => handleRowDragOver(e, key)}
                               onDragLeave={(e) => handleRowDragLeave(e, key)}
                               onDrop={(e) => void handleRowDrop(e, task, dateTasks)}
@@ -4367,11 +4338,12 @@ export default function HomePage() {
                                 handleConfirmUploadToExisting(key)
                               }
                               onUploadExistingNow={() =>
-                                void handleUploadExistingTaskFiles(task, false)
+                                handleUploadExistingTaskFiles(task, false)
                               }
                               onRetryFailed={() =>
-                                void handleUploadExistingTaskFiles(task, true)
+                                handleUploadExistingTaskFiles(task, true)
                               }
+                              onCancelRowUpload={() => handleCancelTaskUpload(key)}
                             />
                           )}
                           </React.Fragment>
@@ -4442,8 +4414,64 @@ export default function HomePage() {
         </div>
       )}
 
-      {/* iOS 18 Dynamic Island Floating Dock */}
-      <aside className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[94vw] sm:w-auto max-w-[96vw] bg-[#1C1C1E]/92 backdrop-blur-2xl border border-white/12 py-2 px-3 rounded-2xl sm:rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.35)] text-white transition-all ring-1 ring-white/10">
+      {/* iOS 18 Dynamic Island Floating Dock (Dual-tier non-blocking during parallel uploads) */}
+      <aside
+        className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[94vw] sm:w-auto max-w-[96vw] bg-[#1C1C1E]/92 backdrop-blur-2xl border border-white/12 py-2 px-3 shadow-[0_20px_50px_rgba(0,0,0,0.35)] text-white transition-all ring-1 ring-white/10 ${
+          uploadPoolSnapshot.isActive ? "rounded-2xl" : "rounded-2xl sm:rounded-full"
+        }`}
+      >
+        {uploadPoolSnapshot.isActive && (
+          <div className="border-b border-white/10 pb-2 mb-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-3 sm:gap-5">
+              <div className="flex items-center gap-2 min-w-0">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#34C759] shrink-0" />
+                <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold text-white whitespace-nowrap">
+                    {uploadPoolSnapshot.activeUploadCount > 0
+                      ? `อัปโหลดพร้อมกัน ${uploadPoolSnapshot.activeUploadCount} ไฟล์ (${uploadPoolSnapshot.activeTaskCount} งาน)`
+                      : `เตรียมคิวอัปโหลด (${uploadPoolSnapshot.queuedCount} ไฟล์)...`}
+                  </span>
+                  <span className="text-[11px] font-mono font-bold text-white/85 tabular-nums whitespace-nowrap">
+                    {uploadPoolSnapshot.completedCount}/{uploadPoolSnapshot.totalCount} ·{" "}
+                    <span className="text-[#34C759]">{uploadPoolSnapshot.percent}%</span>
+                  </span>
+                  {uploadPoolSnapshot.speedBytesPerSec > 0 && (
+                    <span className="text-[10.5px] font-mono text-white/65 tabular-nums whitespace-nowrap">
+                      {formatUploadSpeed(uploadPoolSnapshot.speedBytesPerSec)}
+                      {uploadPoolSnapshot.etaSeconds !== null
+                        ? ` · เหลือ ~${formatEtaSeconds(uploadPoolSnapshot.etaSeconds)}`
+                        : ""}
+                    </span>
+                  )}
+                  {uploadPoolSnapshot.isRateLimitThrottled && (
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#FF9500]/20 text-[#FFB340] border border-[#FF9500]/30 whitespace-nowrap">
+                      ปรับความถี่อัตโนมัติ
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleCancelAllUploads}
+                className="px-2.5 py-1 text-[11px] font-semibold text-[#FF3B30] bg-[#FF3B30]/20 hover:bg-[#FF3B30]/30 active:scale-95 border border-[#FF3B30]/30 rounded-full transition-all cursor-pointer inline-flex items-center gap-1 shrink-0 whitespace-nowrap"
+                title="หยุดอัปโหลดทั้งหมดทุกงาน"
+              >
+                <X className="w-3 h-3 text-[#FF3B30]" />
+                <span>หยุดทั้งหมด</span>
+              </button>
+            </div>
+            <div className="h-1 w-full rounded-full bg-white/10 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-200 ${
+                  uploadPoolSnapshot.failedCount > 0 ? "bg-[#FF9500]" : "bg-[#34C759]"
+                }`}
+                style={{ width: `${uploadPoolSnapshot.percent}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {isSyncing ? (
           // สถานะกำลังส่งคำขอสร้างโฟลเดอร์ (มีปุ่มยกเลิกการส่งคำขอ)
           <div className="flex items-center justify-between gap-3 sm:gap-5 whitespace-nowrap">
@@ -4463,38 +4491,8 @@ export default function HomePage() {
               <span>ยกเลิก (Esc)</span>
             </button>
           </div>
-        ) : isUploadingFiles ? (
-          // สถานะกำลังอัปโหลดไฟล์ตรงเข้า Google Drive
-          <div className="flex items-center justify-between gap-3 sm:gap-5">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <Loader2 className="w-4 h-4 animate-spin text-[#34C759] shrink-0" />
-              <div className="min-w-0">
-                <div className="text-xs sm:text-sm font-semibold text-white whitespace-nowrap">
-                  กำลังอัปโหลดไฟล์ขึ้น Drive... (
-                  {uploadBannerProgress?.completed || 0}/{uploadBannerProgress?.total || 0}){" "}
-                  <span className="font-mono text-[#34C759]">
-                    {uploadBannerProgress?.percent || 0}%
-                  </span>
-                </div>
-                {uploadBannerProgress?.currentFileName && (
-                  <div className="text-[10px] text-white/65 truncate max-w-[260px] sm:max-w-[360px]">
-                    {uploadBannerProgress.currentFileName}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <button
-              onClick={handleCancelUpload}
-              className="px-3.5 py-1.5 text-xs font-semibold text-[#FF3B30] bg-[#FF3B30]/20 hover:bg-[#FF3B30]/30 active:scale-95 border border-[#FF3B30]/30 rounded-full transition-all cursor-pointer inline-flex items-center gap-1.5 shrink-0"
-              title="ยกเลิกการอัปโหลดไฟล์ หรือกดปุ่ม Esc"
-            >
-              <X className="w-3.5 h-3.5 text-[#FF3B30]" />
-              <span>ยกเลิก (Esc)</span>
-            </button>
-          </div>
         ) : (
-          // สถานะปกติพร้อมกดสร้างโฟลเดอร์ (แถวเดียวกระชับบนจอปกติ / เรียงเป็นระเบียบบนจอมือถือ)
+          // สถานะปกติพร้อมกดสร้างโฟลเดอร์และอัปโหลดแทรกเพิ่มได้ตลอดเวลา
           (() => {
             const queuedSelectedFileCount = selectedTaskKeys.reduce((sum, key) => {
               const q = uploadQueueMap[key];
@@ -4502,12 +4500,40 @@ export default function HomePage() {
               if (q.hasExistingBothLinksWarning && !q.confirmedUploadToExisting) return sum;
               return (
                 sum +
-                q.items.filter((item) => item.enabled && item.status !== "done").length
+                q.items.filter(
+                  (item) =>
+                    item.enabled && (item.status === "pending" || item.status === "error")
+                ).length
               );
             }, 0);
 
             const duplicateSelectedRowsCount = selectedTaskKeys.filter((key) => {
               const q = uploadQueueMap[key];
+              return Boolean(q && findDuplicateEnabledUploadNames(q.items).length > 0);
+            }).length;
+
+            const readyExistingUploadTasks = tasks.filter((t) => {
+              if (!hasBothFolderLinks(t)) return false;
+              const q = uploadQueueMap[getTaskKey(t.sheetName, t.row)];
+              if (!q || !q.confirmedUploadToExisting) return false;
+              return q.items.some(
+                (item) =>
+                  item.enabled && (item.status === "pending" || item.status === "error")
+              );
+            });
+            const readyExistingFileCount = readyExistingUploadTasks.reduce((sum, t) => {
+              const q = uploadQueueMap[getTaskKey(t.sheetName, t.row)];
+              if (!q) return sum;
+              return (
+                sum +
+                q.items.filter(
+                  (item) =>
+                    item.enabled && (item.status === "pending" || item.status === "error")
+                ).length
+              );
+            }, 0);
+            const duplicateReadyExistingCount = readyExistingUploadTasks.filter((t) => {
+              const q = uploadQueueMap[getTaskKey(t.sheetName, t.row)];
               return Boolean(q && findDuplicateEnabledUploadNames(q.items).length > 0);
             }).length;
 
@@ -4528,7 +4554,7 @@ export default function HomePage() {
 
                 <div className="hidden sm:block w-px h-5 bg-white/15 shrink-0" />
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0 flex-wrap sm:flex-nowrap">
                   {(dirtyProductItems.length > 0 || isSavingAnyProduct) && (
                     <button
                       type="button"
@@ -4554,6 +4580,36 @@ export default function HomePage() {
                         <>
                           <Save className="w-3.5 h-3.5 text-white shrink-0" />
                           <span>บันทึก Products ({dirtyProductItems.length})</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  {readyExistingUploadTasks.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleUploadAllReadyExistingTasks}
+                      className={`flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white active:scale-[0.98] rounded-full transition-all cursor-pointer ${
+                        duplicateReadyExistingCount > 0
+                          ? "bg-[#FF3B30] hover:bg-[#E02E24] shadow-[0_4px_14px_rgba(255,59,48,0.35)]"
+                          : "bg-[#34C759] hover:bg-[#2DB34E] shadow-[0_4px_14px_rgba(52,199,89,0.35)]"
+                      }`}
+                      title="อัปโหลดไฟล์ทุกแถวที่มีลิงก์เดิมและยืนยันแล้วพร้อมกันในครั้งเดียว"
+                    >
+                      {duplicateReadyExistingCount > 0 ? (
+                        <>
+                          <AlertCircle className="w-3.5 h-3.5 text-white shrink-0" />
+                          <span>
+                            ไฟล์ซ้ำในโฟลเดอร์เดิม ({duplicateReadyExistingCount} งาน)
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Upload className="w-3.5 h-3.5 text-white shrink-0" />
+                          <span>
+                            อัปโหลดเข้าโฟลเดอร์เดิมทั้งหมด ({readyExistingUploadTasks.length} งาน ·{" "}
+                            {readyExistingFileCount} ไฟล์)
+                          </span>
                         </>
                       )}
                     </button>

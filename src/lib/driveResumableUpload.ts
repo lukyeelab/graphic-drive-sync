@@ -1,14 +1,40 @@
 export const CHUNK_SIZE = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB required by Google Drive API)
+export const MEDIUM_CHUNK_SIZE = 16 * 1024 * 1024; // 16 MiB (multiple of 256 KiB)
+export const LARGE_CHUNK_SIZE = 32 * 1024 * 1024; // 32 MiB (multiple of 256 KiB)
 
-const MAX_CHUNK_RETRIES = 3;
+const MAX_CHUNK_RETRIES = 5;
+const LARGE_CHUNK_THRESHOLD_BYTES = 100 * 1024 * 1024; // 100 MiB
+
+export function resolveAdaptiveChunkSize(fileSize: number): number {
+  if (!Number.isFinite(fileSize) || fileSize <= LARGE_CHUNK_THRESHOLD_BYTES) {
+    return MEDIUM_CHUNK_SIZE;
+  }
+  return LARGE_CHUNK_SIZE;
+}
+
+export function isDriveRateLimitResponse(status: number, bodyText: string): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  const lower = (bodyText || "").toLowerCase();
+  if (lower.includes("storagequotaexceeded") || lower.includes("storage quota")) {
+    return false;
+  }
+  return (
+    lower.includes("ratelimitexceeded") ||
+    lower.includes("userratelimitexceeded") ||
+    lower.includes("sharingratelimitexceeded") ||
+    lower.includes("quota exceeded for quota metric") ||
+    lower.includes("rate limit")
+  );
+}
 
 export class DriveUploadError extends Error {
-  readonly code: "ABORTED" | "CORS_OR_NETWORK" | "HTTP_ERROR" | "QUOTA_EXCEEDED";
+  readonly code: "ABORTED" | "CORS_OR_NETWORK" | "HTTP_ERROR" | "QUOTA_EXCEEDED" | "RATE_LIMITED";
   readonly status?: number;
 
   constructor(
     message: string,
-    code: "ABORTED" | "CORS_OR_NETWORK" | "HTTP_ERROR" | "QUOTA_EXCEEDED",
+    code: "ABORTED" | "CORS_OR_NETWORK" | "HTTP_ERROR" | "QUOTA_EXCEEDED" | "RATE_LIMITED",
     status?: number
   ) {
     super(message);
@@ -166,8 +192,19 @@ async function queryUploadedOffset(
 }
 
 function parseDriveErrorFromResponse(status: number, bodyText: string): DriveUploadError {
+  if (isDriveRateLimitResponse(status, bodyText)) {
+    return new DriveUploadError(
+      "Google Drive จำกัดความถี่ชั่วคราว (Rate Limit) กรุณาลองใหม่อีกครั้ง",
+      "RATE_LIMITED",
+      status
+    );
+  }
   const lower = (bodyText || "").toLowerCase();
-  if (lower.includes("storagequotaexceeded") || lower.includes("quota")) {
+  if (
+    lower.includes("storagequotaexceeded") ||
+    lower.includes("storage quota") ||
+    lower.includes("drive storage")
+  ) {
     return new DriveUploadError(
       "พื้นที่ Google Drive ของบัญชีที่ Deploy Apps Script เต็มแล้ว",
       "QUOTA_EXCEEDED",
@@ -196,40 +233,68 @@ export async function uploadFileToDriveSession(params: {
   mimeType: string;
   signal?: AbortSignal;
   onProgress?: (uploadedBytes: number, totalBytes: number) => void;
+  onRateLimit?: (backoffMs: number) => void;
 }): Promise<DriveUploadResult> {
-  const { file, sessionUri, mimeType, signal, onProgress } = params;
+  const { file, sessionUri, mimeType, signal, onProgress, onRateLimit } = params;
   const totalSize = file.size;
   const safeMime = mimeType || "application/octet-stream";
 
   if (totalSize === 0) {
-    const res = await sendXhrPut({
-      url: sessionUri,
-      body: new Blob([]),
-      headers: {
-        "Content-Type": safeMime,
-      },
-      signal,
-    });
-    if (res.status === 200 || res.status === 201) {
-      onProgress?.(0, 0);
-      try {
-        return JSON.parse(res.responseText || "{}") as DriveUploadResult;
-      } catch {
-        return {};
+    let retries = 0;
+    while (true) {
+      if (signal?.aborted) {
+        throw new DriveUploadError("ยกเลิกการอัปโหลดแล้ว", "ABORTED");
       }
+      const res = await sendXhrPut({
+        url: sessionUri,
+        body: new Blob([]),
+        headers: {
+          "Content-Type": safeMime,
+        },
+        signal,
+      });
+      if (res.status === 200 || res.status === 201) {
+        onProgress?.(0, 0);
+        try {
+          return JSON.parse(res.responseText || "{}") as DriveUploadResult;
+        } catch {
+          return {};
+        }
+      }
+
+      const isRateLimit = isDriveRateLimitResponse(res.status, res.responseText);
+      const isTransient =
+        res.status === 500 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504;
+
+      if ((isRateLimit || isTransient) && retries < MAX_CHUNK_RETRIES) {
+        retries += 1;
+        const baseMs = isRateLimit ? 1500 : 1000;
+        const backoffMs =
+          Math.min(20000, baseMs * Math.pow(2, retries - 1)) + Math.floor(Math.random() * 600);
+        if (isRateLimit) {
+          onRateLimit?.(backoffMs);
+        }
+        await sleep(backoffMs, signal);
+        continue;
+      }
+
+      throw parseDriveErrorFromResponse(res.status, res.responseText);
     }
-    throw parseDriveErrorFromResponse(res.status, res.responseText);
   }
 
   let offset = 0;
   let retries = 0;
+  const chunkSize = resolveAdaptiveChunkSize(totalSize);
 
   while (offset < totalSize) {
     if (signal?.aborted) {
       throw new DriveUploadError("ยกเลิกการอัปโหลดแล้ว", "ABORTED");
     }
 
-    const end = Math.min(offset + CHUNK_SIZE, totalSize);
+    const end = Math.min(offset + chunkSize, totalSize);
     const chunk = file.slice(offset, end);
     const chunkStart = offset;
 
@@ -260,27 +325,43 @@ export async function uploadFileToDriveSession(params: {
       if (res.status === 308) {
         retries = 0;
         const upper = parseRangeUpperBound(res.rangeHeader);
-        offset = upper !== null ? Math.max(upper + 1, end) : end;
+        offset = upper !== null ? upper + 1 : end;
         onProgress?.(Math.min(offset, totalSize), totalSize);
         continue;
       }
 
+      const isRateLimit = isDriveRateLimitResponse(res.status, res.responseText);
       const isTransient =
-        res.status === 429 ||
         res.status === 500 ||
         res.status === 502 ||
         res.status === 503 ||
         res.status === 504;
 
-      if (isTransient && retries < MAX_CHUNK_RETRIES) {
+      if ((isRateLimit || isTransient) && retries < MAX_CHUNK_RETRIES) {
         retries += 1;
-        await sleep(1000 * Math.pow(2, retries - 1), signal);
-        const statusCheck = await queryUploadedOffset(sessionUri, totalSize, signal);
-        if (statusCheck.done) {
-          onProgress?.(totalSize, totalSize);
-          return statusCheck.result || {};
+        const baseMs = isRateLimit ? 1500 : 1000;
+        const backoffMs =
+          Math.min(20000, baseMs * Math.pow(2, retries - 1)) + Math.floor(Math.random() * 600);
+        if (isRateLimit) {
+          onRateLimit?.(backoffMs);
         }
-        offset = statusCheck.nextOffset;
+        await sleep(backoffMs, signal);
+
+        if (offset > 0 || !isRateLimit) {
+          try {
+            const statusCheck = await queryUploadedOffset(sessionUri, totalSize, signal);
+            if (statusCheck.done) {
+              onProgress?.(totalSize, totalSize);
+              return statusCheck.result || {};
+            }
+            offset = statusCheck.nextOffset;
+          } catch (probeErr) {
+            if (probeErr instanceof DriveUploadError && probeErr.code === "ABORTED") {
+              throw probeErr;
+            }
+            // Ignore non-ABORTED probe failure and retry from current offset
+          }
+        }
         continue;
       }
 
@@ -290,26 +371,30 @@ export async function uploadFileToDriveSession(params: {
         throw err;
       }
 
-      // If network/CORS failed on very first chunk at offset 0, retry once briefly in case of transient hiccup,
-      // otherwise surface clear CORS/network error immediately.
-      if (
-        err instanceof DriveUploadError &&
-        err.code === "CORS_OR_NETWORK" &&
-        offset > 0 &&
-        retries < MAX_CHUNK_RETRIES
-      ) {
-        retries += 1;
-        await sleep(1200 * retries, signal);
-        try {
-          const statusCheck = await queryUploadedOffset(sessionUri, totalSize, signal);
-          if (statusCheck.done) {
-            onProgress?.(totalSize, totalSize);
-            return statusCheck.result || {};
-          }
-          offset = statusCheck.nextOffset;
+      if (err instanceof DriveUploadError && err.code === "CORS_OR_NETWORK") {
+        // Allow 1 quick retry at offset 0 for transient connection resets during parallel bursts
+        if (offset === 0 && retries === 0) {
+          retries += 1;
+          await sleep(800, signal);
           continue;
-        } catch {
-          // Fall through to throw original error on final retry
+        }
+        if (offset > 0 && retries < MAX_CHUNK_RETRIES) {
+          retries += 1;
+          await sleep(1200 * retries, signal);
+          try {
+            const statusCheck = await queryUploadedOffset(sessionUri, totalSize, signal);
+            if (statusCheck.done) {
+              onProgress?.(totalSize, totalSize);
+              return statusCheck.result || {};
+            }
+            offset = statusCheck.nextOffset;
+            continue;
+          } catch (probeErr) {
+            if (probeErr instanceof DriveUploadError && probeErr.code === "ABORTED") {
+              throw probeErr;
+            }
+            // Fall through to throw original error on final retry
+          }
         }
       }
 

@@ -1,6 +1,6 @@
 export type UploadTargetSide = "TH" | "INTER";
 
-export type QueuedFileStatus = "pending" | "uploading" | "done" | "error";
+export type QueuedFileStatus = "pending" | "queued" | "uploading" | "done" | "error";
 
 export type ExistingFileConflictMode = "overwrite" | "separate";
 

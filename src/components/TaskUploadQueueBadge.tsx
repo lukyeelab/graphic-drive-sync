@@ -58,10 +58,12 @@ export function TaskUploadQueuePill({
   const uploadedBytes = enabledItems.reduce((sum, i) => sum + i.uploadedBytes, 0);
 
   const uploadingItems = enabledItems.filter((i) => i.status === "uploading");
+  const queuedItems = enabledItems.filter((i) => i.status === "queued");
   const doneItems = enabledItems.filter((i) => i.status === "done");
   const failedItems = enabledItems.filter((i) => i.status === "error");
 
   const isRowUploading = uploadingItems.length > 0;
+  const isRowActive = isRowUploading || queuedItems.length > 0;
   const allDone = enabledItems.length > 0 && doneItems.length === enabledItems.length;
   const overallPercent =
     totalBytes > 0
@@ -101,7 +103,7 @@ export function TaskUploadQueuePill({
               : "คลิกเพื่อเปิดดู/ปรับแต่งรายการไฟล์แบบเต็มแถว"
           }
         >
-          {isRowUploading ? (
+          {isRowActive ? (
             <Loader2 className="w-3 h-3 text-[#007AFF] animate-spin shrink-0" />
           ) : hasDuplicates ? (
             <AlertTriangle className="w-3 h-3 text-[#FF3B30] shrink-0" />
@@ -126,9 +128,18 @@ export function TaskUploadQueuePill({
             className={`text-[10px] truncate tabular-nums ${
               hasDuplicates ? "text-[#D70015] font-bold" : "font-medium text-[#636366]"
             }`}
+            title={
+              uploadingItems.length > 1
+                ? `กำลังอัปโหลดพร้อมกัน ${uploadingItems.length} ไฟล์`
+                : undefined
+            }
           >
             {isRowUploading
-              ? `${overallPercent}%`
+              ? uploadingItems.length > 1
+                ? `${overallPercent}% · ×${uploadingItems.length}`
+                : `${overallPercent}%`
+              : queuedItems.length > 0
+              ? "รอคิว..."
               : hasDuplicates
               ? "ชื่อไฟล์ซ้ำ"
               : needsExistingConfirm
@@ -147,7 +158,7 @@ export function TaskUploadQueuePill({
           )}
         </button>
 
-        {!isRowUploading && (
+        {!isRowActive && (
           <button
             type="button"
             onClick={onClearQueue}
@@ -159,7 +170,7 @@ export function TaskUploadQueuePill({
         )}
       </div>
 
-      {(isRowUploading || (doneItems.length > 0 && !allDone) || failedItems.length > 0) && (
+      {(isRowActive || (doneItems.length > 0 && !allDone) || failedItems.length > 0) && (
         <div className="h-[2px] w-full bg-black/[0.06]">
           <div
             className={`h-full transition-all duration-200 ${
@@ -183,7 +194,6 @@ interface TaskUploadQueueDetailRowProps {
   queue: TaskUploadQueue;
   driveFiles?: TaskDriveFilesState;
   hasBothLinks: boolean;
-  isUploading: boolean;
   onDragOver: (e: React.DragEvent<HTMLTableRowElement>) => void;
   onDragLeave: (e: React.DragEvent<HTMLTableRowElement>) => void;
   onDrop: (e: React.DragEvent<HTMLTableRowElement>) => void;
@@ -199,6 +209,7 @@ interface TaskUploadQueueDetailRowProps {
   onConfirmUploadToExisting: () => void;
   onUploadExistingNow: () => void;
   onRetryFailed: () => void;
+  onCancelRowUpload?: () => void;
 }
 
 /**
@@ -210,7 +221,6 @@ export function TaskUploadQueueDetailRow({
   queue,
   driveFiles,
   hasBothLinks,
-  isUploading,
   onDragOver,
   onDragLeave,
   onDrop,
@@ -226,6 +236,7 @@ export function TaskUploadQueueDetailRow({
   onConfirmUploadToExisting,
   onUploadExistingNow,
   onRetryFailed,
+  onCancelRowUpload,
 }: TaskUploadQueueDetailRowProps) {
   const [draggingFile, setDraggingFile] = useState<{
     id: string;
@@ -247,11 +258,13 @@ export function TaskUploadQueueDetailRow({
   const uploadedBytes = enabledItems.reduce((sum, i) => sum + i.uploadedBytes, 0);
 
   const uploadingItems = enabledItems.filter((i) => i.status === "uploading");
+  const queuedItems = enabledItems.filter((i) => i.status === "queued");
   const doneItems = enabledItems.filter((i) => i.status === "done");
   const failedItems = enabledItems.filter((i) => i.status === "error");
   const pendingItems = enabledItems.filter((i) => i.status === "pending");
 
   const isRowUploading = uploadingItems.length > 0;
+  const isRowActive = isRowUploading || queuedItems.length > 0;
   const allDone = enabledItems.length > 0 && doneItems.length === enabledItems.length;
   const overallPercent =
     totalBytes > 0
@@ -292,7 +305,7 @@ export function TaskUploadQueueDetailRow({
     hasEnabledInterMedia &&
     !hasEnabledInterPsd &&
     hasShareableThPsd &&
-    !isRowUploading &&
+    !isRowActive &&
     !allDone;
 
   const skippedSubfolders = queue.skipped.filter((s) => s.reason === "subfolder").length;
@@ -329,7 +342,6 @@ export function TaskUploadQueueDetailRow({
     }
 
     if (
-      !isUploading &&
       e.dataTransfer?.types &&
       Array.from(e.dataTransfer.types).includes("Files")
     ) {
@@ -391,7 +403,6 @@ export function TaskUploadQueueDetailRow({
     }
 
     if (
-      !isUploading &&
       e.dataTransfer?.types &&
       Array.from(e.dataTransfer.types).includes("Files")
     ) {
@@ -451,7 +462,7 @@ export function TaskUploadQueueDetailRow({
 
   const renderFileItem = (item: QueuedUploadFile) => {
     const isLocked =
-      item.status === "uploading" || item.status === "done" || isUploading;
+      item.status === "queued" || item.status === "uploading" || item.status === "done";
     const isBeingDragged = draggingFile?.id === item.id;
     const isDuplicate = item.enabled && duplicateFileIdSet.has(item.id);
     const conflictRes = conflictResolutionByFileId.get(item.id);
@@ -489,6 +500,8 @@ export function TaskUploadQueueDetailRow({
             ? "bg-[#FF3B30]/[0.06] border-[#FF3B30]/25"
             : item.status === "done"
             ? "bg-[#34C759]/[0.06] border-[#34C759]/25"
+            : item.status === "queued"
+            ? "bg-[#007AFF]/[0.03] border-[#007AFF]/20"
             : "bg-white border-black/[0.06] hover:border-black/[0.14]"
         }`}
       >
@@ -566,6 +579,12 @@ export function TaskUploadQueueDetailRow({
                     (ไม่มีสิทธิ์ทับไฟล์เดิม จึงแยกไฟล์ให้)
                   </span>
                 )}
+              {item.status === "queued" && (
+                <span className="text-[#007AFF] font-semibold inline-flex items-center gap-1">
+                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                  รอคิวอัป...
+                </span>
+              )}
               {item.status === "uploading" && (
                 <span className="text-[#007AFF] font-semibold tabular-nums">
                   กำลังอัปโหลด {item.progress}%
@@ -665,8 +684,6 @@ export function TaskUploadQueueDetailRow({
             <div className="flex items-center gap-2 flex-wrap shrink-0">
               {hasBothLinks &&
                 queue.confirmedUploadToExisting &&
-                !isUploading &&
-                !isRowUploading &&
                 pendingItems.length > 0 && (
                   <button
                     type="button"
@@ -684,7 +701,19 @@ export function TaskUploadQueueDetailRow({
                   </button>
                 )}
 
-              {failedItems.length > 0 && !isUploading && !isRowUploading && (
+              {isRowActive && onCancelRowUpload && (
+                <button
+                  type="button"
+                  onClick={onCancelRowUpload}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FF3B30]/12 hover:bg-[#FF3B30]/20 text-[#D70015] border border-[#FF3B30]/25 text-[11px] font-semibold cursor-pointer transition-colors"
+                  title="หยุดอัปโหลดเฉพาะงานแถวนี้ (งานอื่นยังวิ่งต่อปกติ)"
+                >
+                  <X className="w-3 h-3" />
+                  <span>หยุดแถวนี้</span>
+                </button>
+              )}
+
+              {failedItems.length > 0 && !isRowActive && (
                 <button
                   type="button"
                   onClick={onRetryFailed}
@@ -704,7 +733,7 @@ export function TaskUploadQueueDetailRow({
                 <span>ย่อเก็บ</span>
               </button>
 
-              {!isRowUploading && (
+              {!isRowActive && (
                 <button
                   type="button"
                   onClick={onClearQueue}
@@ -753,7 +782,7 @@ export function TaskUploadQueueDetailRow({
               </div>
 
               <div className="flex items-center gap-2 flex-wrap shrink-0">
-                {driveFiles.loaded && enabledDriveConflictCount > 0 && !isRowUploading && (
+                {driveFiles.loaded && enabledDriveConflictCount > 0 && !isRowActive && (
                   <div className="inline-flex items-center rounded-full bg-[#F2F2F7] p-0.5 border border-black/[0.06]">
                     <button
                       type="button"
@@ -827,7 +856,7 @@ export function TaskUploadQueueDetailRow({
           )}
 
           {/* Overall Upload Progress Strip */}
-          {(isRowUploading || doneItems.length > 0 || failedItems.length > 0) && (
+          {(isRowActive || doneItems.length > 0 || failedItems.length > 0) && (
             <div className="rounded-xl bg-white border border-black/[0.06] px-3 py-2 space-y-1.5">
               <div className="flex items-center justify-between text-xs">
                 <span
@@ -839,8 +868,12 @@ export function TaskUploadQueueDetailRow({
                       : "text-[#007AFF] font-semibold"
                   }
                 >
-                  {isRowUploading
+                  {uploadingItems.length > 1
+                    ? `กำลังอัปโหลดพร้อมกัน ${uploadingItems.length} ไฟล์ (${doneItems.length}/${enabledItems.length} เสร็จแล้ว)`
+                    : uploadingItems.length === 1
                     ? `กำลังอัปโหลดไฟล์ขึ้น Google Drive... (${doneItems.length}/${enabledItems.length} ไฟล์)`
+                    : queuedItems.length > 0
+                    ? `อยู่ในคิวอัปโหลดพร้อมกัน... (รอ ${queuedItems.length} ไฟล์ · เสร็จแล้ว ${doneItems.length}/${enabledItems.length})`
                     : allDone
                     ? `อัปโหลดไฟล์สำเร็จครบทั้งหมด ${doneItems.length} ไฟล์แล้ว`
                     : failedItems.length > 0

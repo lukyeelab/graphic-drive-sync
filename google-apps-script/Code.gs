@@ -3803,6 +3803,27 @@ function getHeaderCaseInsensitive(headersObj, targetName) {
 }
 
 /**
+ * ตรวจสอบว่า error จาก Google Drive API เป็นแบบชั่วคราว/Rate Limit ที่ควร Retry อัตโนมัติหรือไม่
+ */
+function isTransientDriveSessionError(statusCode, bodyText) {
+  if (statusCode === 429 || statusCode === 500 || statusCode === 502 || statusCode === 503 || statusCode === 504) {
+    return true;
+  }
+  if (statusCode !== 403) return false;
+  const lower = String(bodyText || "").toLowerCase();
+  if (lower.includes("storagequotaexceeded") || lower.includes("storage quota")) {
+    return false;
+  }
+  return (
+    lower.includes("ratelimitexceeded") ||
+    lower.includes("userratelimitexceeded") ||
+    lower.includes("sharingratelimitexceeded") ||
+    lower.includes("quota exceeded for quota metric") ||
+    lower.includes("rate limit")
+  );
+}
+
+/**
  * แปลข้อความ Error จาก Google Drive API เป็นภาษาไทยที่เข้าใจง่าย
  */
 function translateDriveUploadSessionError(statusCode, bodyText, isPatch) {
@@ -3819,7 +3840,17 @@ function translateDriveUploadSessionError(statusCode, bodyText, isPatch) {
   } catch (e) {}
 
   const combined = `${reason} ${rawMessage} ${bodyText || ""}`.toLowerCase();
-  if (combined.includes("storagequotaexceeded") || combined.includes("quota")) {
+  if (
+    statusCode === 429 ||
+    combined.includes("ratelimitexceeded") ||
+    combined.includes("userratelimitexceeded") ||
+    combined.includes("sharingratelimitexceeded") ||
+    combined.includes("quota exceeded for quota metric") ||
+    combined.includes("rate limit")
+  ) {
+    return "Google Drive จำกัดความถี่ชั่วคราว (Rate Limit) ระบบจะลองใหม่อัตโนมัติหรือกรุณากดลองใหม่อีกครั้ง";
+  }
+  if (combined.includes("storagequotaexceeded") || combined.includes("storage quota")) {
     return "พื้นที่ Google Drive ของบัญชีที่ Deploy Apps Script เต็มแล้ว";
   }
   if (isPatch && (statusCode === 403 || combined.includes("insufficient"))) {
@@ -4056,33 +4087,55 @@ function createUploadSessionsBatch(payload) {
   }
 
   if (fetchRequests.length > 0) {
-    const responses = UrlFetchApp.fetchAll(fetchRequests);
-    for (let r = 0; r < responses.length; r++) {
-      const meta = fetchIndices[r];
-      const res = responses[r];
-      const statusCode = res.getResponseCode();
-      const resHeaders = res.getAllHeaders ? res.getAllHeaders() : res.getHeaders();
-      const sessionUri = getHeaderCaseInsensitive(resHeaders, "location");
-      const corsOriginEchoed = getHeaderCaseInsensitive(resHeaders, "access-control-allow-origin");
+    let pendingIndices = [];
+    for (let r = 0; r < fetchRequests.length; r++) {
+      pendingIndices.push(r);
+    }
 
-      if (statusCode >= 200 && statusCode < 300 && sessionUri) {
-        results[meta.index] = {
-          clientId: meta.clientId,
-          success: true,
-          sessionUri: sessionUri,
-          corsOriginEchoed: corsOriginEchoed,
-          error: "",
-        };
-      } else {
-        const bodyText = res.getContentText ? res.getContentText() : "";
-        results[meta.index] = {
-          clientId: meta.clientId,
-          success: false,
-          sessionUri: "",
-          corsOriginEchoed: corsOriginEchoed,
-          error: translateDriveUploadSessionError(statusCode, bodyText, meta.isPatch),
-        };
+    const MAX_SESSION_RETRY_ATTEMPTS = 2;
+    for (let attempt = 0; attempt <= MAX_SESSION_RETRY_ATTEMPTS && pendingIndices.length > 0; attempt++) {
+      if (attempt > 0) {
+        Utilities.sleep(800 * attempt + Math.floor(Math.random() * 400));
       }
+
+      const attemptRequests = pendingIndices.map((idx) => fetchRequests[idx]);
+      const responses = UrlFetchApp.fetchAll(attemptRequests);
+      const nextRetryIndices = [];
+
+      for (let k = 0; k < responses.length; k++) {
+        const reqIdx = pendingIndices[k];
+        const meta = fetchIndices[reqIdx];
+        const res = responses[k];
+        const statusCode = res.getResponseCode();
+        const resHeaders = res.getAllHeaders ? res.getAllHeaders() : res.getHeaders();
+        const sessionUri = getHeaderCaseInsensitive(resHeaders, "location");
+        const corsOriginEchoed = getHeaderCaseInsensitive(resHeaders, "access-control-allow-origin");
+
+        if (statusCode >= 200 && statusCode < 300 && sessionUri) {
+          results[meta.index] = {
+            clientId: meta.clientId,
+            success: true,
+            sessionUri: sessionUri,
+            corsOriginEchoed: corsOriginEchoed,
+            error: "",
+          };
+        } else {
+          const bodyText = res.getContentText ? res.getContentText() : "";
+          if (attempt < MAX_SESSION_RETRY_ATTEMPTS && isTransientDriveSessionError(statusCode, bodyText)) {
+            nextRetryIndices.push(reqIdx);
+            continue;
+          }
+          results[meta.index] = {
+            clientId: meta.clientId,
+            success: false,
+            sessionUri: "",
+            corsOriginEchoed: corsOriginEchoed,
+            error: translateDriveUploadSessionError(statusCode, bodyText, meta.isPatch),
+          };
+        }
+      }
+
+      pendingIndices = nextRetryIndices;
     }
   }
 
