@@ -41,6 +41,7 @@ const SHEET_COL_MAP_CACHE = {};
 let CACHED_OAUTH_TOKEN = null;
 let CACHED_SPREADSHEET_ID = null;
 let CACHED_ACTIVE_SS = null;
+let CACHED_PERM_PROD_META = null;
 
 /**
  * คืนค่าตำแหน่งคอลัมน์เริ่มต้น (1-based) ตามโครงสร้างเดิม
@@ -183,7 +184,8 @@ function getFastActiveSpreadsheet() {
 }
 
 /**
- * ดึง Spreadsheet ID แบบเร็วพิเศษจาก Cache หรือ Memory โดยไม่ต้องปลุก SpreadsheetApp หากไม่จำเป็น
+ * ดึง Spreadsheet ID แบบเร็วพิเศษจาก Memory -> CacheService -> PropertiesService (ถาวร ไม่หมดอายุทุก 6 ชม.)
+ * เพื่อไม่ต้องปลุก SpreadsheetApp.getActiveSpreadsheet() เลย
  */
 function getFastSpreadsheetId() {
   if (CACHED_SPREADSHEET_ID) return CACHED_SPREADSHEET_ID;
@@ -193,8 +195,22 @@ function getFastSpreadsheetId() {
     CACHED_SPREADSHEET_ID = cachedId;
     return cachedId;
   }
+  try {
+    const permId = PropertiesService.getScriptProperties().getProperty("STATIC_SS_ID_PERM_V1");
+    if (permId) {
+      CACHED_SPREADSHEET_ID = permId;
+      try {
+        cache.put("STATIC_SS_ID_V1", permId, 21600);
+      } catch (e) {}
+      return permId;
+    }
+  } catch (e) {}
+
   const ss = getFastActiveSpreadsheet();
   CACHED_SPREADSHEET_ID = ss.getId();
+  try {
+    PropertiesService.getScriptProperties().setProperty("STATIC_SS_ID_PERM_V1", CACHED_SPREADSHEET_ID);
+  } catch (e) {}
   try {
     cache.put("STATIC_SS_ID_V1", CACHED_SPREADSHEET_ID, 21600);
   } catch (e) {}
@@ -2564,6 +2580,7 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     const apiData = fetchSheetsLinksGridDataFast(ssId, sheetRequests);
     const cacheToPut = {};
     const prodMetaToPut = {};
+    const permProdMetaUpdates = {};
 
     let cachedSheetIdsMap = {};
     try {
@@ -2605,13 +2622,20 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
           ? sheetIdByTitle[sName.trim()]
           : cachedSheetIdsMap[sName.trim()]?.sheetId;
 
-      if (colMap.products && colMap.products > 0 && resolvedSheetId !== undefined && resolvedSheetId !== null) {
-        const metaKey = "SHEET_PROD_META_V1_" + getSafeB64Key(sName.trim(), 35);
-        prodMetaToPut[metaKey] = JSON.stringify({
-          sheetId: resolvedSheetId,
-          actualTitle: sName,
-          productsCol: colMap.products,
-        });
+      if (colMap.products && colMap.products > 0) {
+        permProdMetaUpdates[sName.trim()] = {
+          title: sName,
+          col: colMap.products,
+          ...(resolvedSheetId !== undefined && resolvedSheetId !== null ? { sheetId: resolvedSheetId } : {}),
+        };
+        if (resolvedSheetId !== undefined && resolvedSheetId !== null) {
+          const metaKey = "SHEET_PROD_META_V1_" + getSafeB64Key(sName.trim(), 35);
+          prodMetaToPut[metaKey] = JSON.stringify({
+            sheetId: resolvedSheetId,
+            actualTitle: sName,
+            productsCol: colMap.products,
+          });
+        }
       }
 
       if (hasGridData) {
@@ -2637,6 +2661,12 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
     try {
       if (Object.keys(prodMetaToPut).length > 0) {
         scriptCache.putAll(prodMetaToPut, 21600);
+      }
+    } catch (e) {}
+
+    try {
+      if (Object.keys(permProdMetaUpdates).length > 0) {
+        mergePermanentProductsMetaMap(permProdMetaUpdates);
       }
     } catch (e) {}
 
@@ -2956,7 +2986,91 @@ function writeProductsBatchToSheet(spreadsheetId, sheet, updates, colMap) {
   };
 }
 
-function fetchProductsMetaViaApi(ssId, targetTrimmedNames, sheetIdsMap, scriptCache) {
+/**
+ * อ่านแผนที่ตำแหน่งคอลัมน์ Products ถาวรจาก PropertiesService (อยู่ข้าม Deploy และไม่หมดอายุใน 6 ชม.)
+ */
+function getPermanentProductsMetaMap() {
+  if (CACHED_PERM_PROD_META !== null) return CACHED_PERM_PROD_META;
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty("SHEET_PROD_META_PERM_V1");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        CACHED_PERM_PROD_META = parsed;
+        return CACHED_PERM_PROD_META;
+      }
+    }
+  } catch (e) {
+    Logger.log("getPermanentProductsMetaMap error: " + e.message);
+  }
+  CACHED_PERM_PROD_META = {};
+  return CACHED_PERM_PROD_META;
+}
+
+/**
+ * บันทึก/อัปเดตแผนที่ตำแหน่งคอลัมน์ Products ถาวรลง PropertiesService เฉพาะเมื่อมีการเปลี่ยนแปลงจริง
+ */
+function mergePermanentProductsMetaMap(entries) {
+  if (!entries || typeof entries !== "object") return;
+  const keys = Object.keys(entries);
+  if (keys.length === 0) return;
+
+  const map = getPermanentProductsMetaMap();
+  let changed = false;
+
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const incoming = entries[k];
+    if (!incoming || !incoming.title || !incoming.col || incoming.col <= 0) continue;
+    const prev = map[k];
+    const nextEntry = {
+      title: incoming.title,
+      col: incoming.col,
+      ...(incoming.sheetId !== undefined && incoming.sheetId !== null
+        ? { sheetId: incoming.sheetId }
+        : prev && prev.sheetId !== undefined && prev.sheetId !== null
+        ? { sheetId: prev.sheetId }
+        : {}),
+    };
+    if (
+      !prev ||
+      prev.title !== nextEntry.title ||
+      prev.col !== nextEntry.col ||
+      prev.sheetId !== nextEntry.sheetId
+    ) {
+      map[k] = nextEntry;
+      changed = true;
+    }
+  }
+
+  if (!changed) return;
+
+  // จำกัดขนาดไม่เกิน ~120 แท็บล่าสุดเพื่อไม่ให้ Property โตเกินความจำเป็น
+  const allKeys = Object.keys(map);
+  if (allKeys.length > 120) {
+    const sorted = sortSheetNamesDesc(allKeys);
+    const keepSet = {};
+    for (let i = 0; i < Math.min(sorted.length, 120); i++) {
+      keepSet[sorted[i]] = true;
+    }
+    for (let i = 0; i < allKeys.length; i++) {
+      if (!keepSet[allKeys[i]]) {
+        delete map[allKeys[i]];
+      }
+    }
+  }
+
+  try {
+    PropertiesService.getScriptProperties().setProperty("SHEET_PROD_META_PERM_V1", JSON.stringify(map));
+  } catch (e) {
+    Logger.log("mergePermanentProductsMetaMap write error: " + e.message);
+  }
+}
+
+/**
+ * อ่านเฉพาะแถวหัวตาราง C2:T3 ของแท็บที่ระบุด้วย Values.batchGet (เบากว่า Spreadsheets.get GridData และไม่ไล่สแกนแท็บอื่น)
+ */
+function fetchProductsColViaValuesApi(ssId, targetTrimmedNames, sheetIdsMap, scriptCache) {
   const resolved = {};
   if (!Array.isArray(targetTrimmedNames) || targetTrimmedNames.length === 0) {
     return resolved;
@@ -2972,72 +3086,86 @@ function fetchProductsMetaViaApi(ssId, targetTrimmedNames, sheetIdsMap, scriptCa
         activeIdsMap = JSON.parse(refreshedRaw) || activeIdsMap;
       }
     } catch (e) {
-      Logger.log("fetchProductsMetaViaApi refresh SHEET_IDS_V1 error: " + e.message);
+      Logger.log("fetchProductsColViaValuesApi refresh SHEET_IDS_V1 error: " + e.message);
     }
   }
 
-  const actualTitlesToFetch = [];
+  const validPairs = [];
   for (let i = 0; i < targetTrimmedNames.length; i++) {
     const trimmed = targetTrimmedNames[i];
-    const actualTitle = activeIdsMap[trimmed]?.title;
-    if (actualTitle) {
-      actualTitlesToFetch.push(actualTitle);
-    } else {
-      actualTitlesToFetch.push(trimmed);
+    const idEntry = activeIdsMap[trimmed];
+    if (idEntry && idEntry.title) {
+      validPairs.push({ trimmed: trimmed, actualTitle: idEntry.title, sheetId: idEntry.sheetId });
+    } else if (Object.keys(activeIdsMap).length === 0) {
+      validPairs.push({ trimmed: trimmed, actualTitle: trimmed, sheetId: undefined });
     }
   }
 
-  const fields = "sheets(properties(sheetId,title),data(rowData(values(formattedValue))))";
-  const ranges = actualTitlesToFetch.map(t => `'${t.replace(/'/g, "''")}'!C2:T3`);
-  let metaData = null;
+  if (validPairs.length === 0) {
+    return resolved;
+  }
 
-  if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && typeof Sheets.Spreadsheets.get === "function") {
+  const ranges = validPairs.map(p => `'${p.actualTitle.replace(/'/g, "''")}'!C2:T3`);
+  let valueRanges = null;
+
+  if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && Sheets.Spreadsheets.Values && typeof Sheets.Spreadsheets.Values.batchGet === "function") {
     try {
-      metaData = Sheets.Spreadsheets.get(ssId, { ranges: ranges, fields: fields });
+      const res = Sheets.Spreadsheets.Values.batchGet(ssId, {
+        ranges: ranges,
+        valueRenderOption: "FORMATTED_VALUE",
+        fields: "valueRanges(values)"
+      });
+      if (res && Array.isArray(res.valueRanges)) {
+        valueRanges = res.valueRanges;
+      }
     } catch (eAdvMeta) {
-      Logger.log("fetchProductsMetaViaApi Advanced Service error: " + eAdvMeta.message);
+      Logger.log("fetchProductsColViaValuesApi Advanced Service error: " + eAdvMeta.message);
     }
   }
 
-  if (!metaData) {
+  if (!valueRanges) {
     try {
       const token = getFastOAuthToken();
       const rangesParam = ranges.map(r => `ranges=${encodeURIComponent(r)}`).join("&");
-      const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${ssId}?${rangesParam}&fields=${encodeURI(fields)}`;
+      const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${ssId}/values:batchGet?${rangesParam}&valueRenderOption=FORMATTED_VALUE&fields=valueRanges(values)`;
       const res = UrlFetchApp.fetch(apiUrl, {
         method: "get",
         headers: { "Authorization": "Bearer " + token },
         muteHttpExceptions: true
       });
       if (res.getResponseCode() === 200) {
-        metaData = JSON.parse(res.getContentText());
+        const parsed = JSON.parse(res.getContentText());
+        if (parsed && Array.isArray(parsed.valueRanges)) {
+          valueRanges = parsed.valueRanges;
+        }
       } else {
-        Logger.log("fetchProductsMetaViaApi UrlFetchApp (" + res.getResponseCode() + "): " + res.getContentText());
+        Logger.log("fetchProductsColViaValuesApi UrlFetchApp (" + res.getResponseCode() + "): " + res.getContentText());
       }
     } catch (eRestMeta) {
-      Logger.log("fetchProductsMetaViaApi UrlFetchApp exception: " + eRestMeta.message);
+      Logger.log("fetchProductsColViaValuesApi UrlFetchApp exception: " + eRestMeta.message);
     }
   }
 
-  if (metaData && Array.isArray(metaData.sheets) && metaData.sheets.length > 0) {
+  if (valueRanges && valueRanges.length === validPairs.length) {
     const metaToCache = {};
-    for (let i = 0; i < metaData.sheets.length; i++) {
-      const sh = metaData.sheets[i];
-      const actualTitle = sh.properties?.title || "";
-      const sheetId = sh.properties?.sheetId;
-      if (!actualTitle || sheetId === undefined || sheetId === null) continue;
-      const rowData = sh.data?.[0]?.rowData || [];
-      const headerRows = rowData.map(r => (r.values || []).map(v => v.formattedValue || ""));
+    const permUpdates = {};
+    for (let i = 0; i < validPairs.length; i++) {
+      const pair = validPairs[i];
+      const headerRows = valueRanges[i] && Array.isArray(valueRanges[i].values) ? valueRanges[i].values : [];
       const colMap = detectSheetColumnMapFromRows(headerRows, 3);
       const productsCol = colMap.products && colMap.products > 0 ? colMap.products : 0;
-      const trimmed = actualTitle.trim();
-      resolved[trimmed] = {
-        actualTitle: actualTitle,
-        sheetId: sheetId,
+      resolved[pair.trimmed] = {
+        actualTitle: pair.actualTitle,
+        sheetId: pair.sheetId,
         productsCol: productsCol,
       };
       if (productsCol > 0) {
-        metaToCache["SHEET_PROD_META_V1_" + getSafeB64Key(trimmed, 35)] = JSON.stringify(resolved[trimmed]);
+        metaToCache["SHEET_PROD_META_V1_" + getSafeB64Key(pair.trimmed, 35)] = JSON.stringify(resolved[pair.trimmed]);
+        permUpdates[pair.trimmed] = {
+          title: pair.actualTitle,
+          col: productsCol,
+          ...(pair.sheetId !== undefined && pair.sheetId !== null ? { sheetId: pair.sheetId } : {}),
+        };
       }
     }
     try {
@@ -3045,47 +3173,62 @@ function fetchProductsMetaViaApi(ssId, targetTrimmedNames, sheetIdsMap, scriptCa
         scriptCache.putAll(metaToCache, 21600);
       }
     } catch (e) {}
+    try {
+      if (Object.keys(permUpdates).length > 0) {
+        mergePermanentProductsMetaMap(permUpdates);
+      }
+    } catch (e) {}
   }
 
   return resolved;
 }
 
-function executeSheetsBatchUpdateFast(ssId, batchRequests) {
+/**
+ * ยิงเขียนค่าลงเซลล์ตามชื่อแท็บโดยตรง (เช่น '3 มค'!H58) ด้วย Values.batchUpdate รอบเดียว
+ * ไม่ต้องหา sheetId และไม่แตะต้องฟอนต์/สี/กรอบ/Smart Chips เดิมของเซลล์
+ */
+function executeSheetsValuesBatchUpdateFast(ssId, valueRanges) {
   let lastError = "";
-  if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && typeof Sheets.Spreadsheets.batchUpdate === "function") {
+  const requestBody = {
+    valueInputOption: "RAW",
+    data: valueRanges,
+  };
+
+  if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && Sheets.Spreadsheets.Values && typeof Sheets.Spreadsheets.Values.batchUpdate === "function") {
     try {
-      Sheets.Spreadsheets.batchUpdate({ requests: batchRequests }, ssId);
+      Sheets.Spreadsheets.Values.batchUpdate(requestBody, ssId);
       return { ok: true, error: "" };
     } catch (eAdvWrite) {
-      lastError = "Sheets Advanced Service: " + eAdvWrite.message;
-      Logger.log("executeSheetsBatchUpdateFast Advanced Service error: " + eAdvWrite.message);
+      lastError = "Sheets Values Advanced Service: " + eAdvWrite.message;
+      Logger.log("executeSheetsValuesBatchUpdateFast Advanced Service error: " + eAdvWrite.message);
     }
   }
 
   try {
     const token = getFastOAuthToken();
-    const writeRes = UrlFetchApp.fetch(`https://sheets.googleapis.com/v4/spreadsheets/${ssId}:batchUpdate`, {
+    const writeRes = UrlFetchApp.fetch(`https://sheets.googleapis.com/v4/spreadsheets/${ssId}/values:batchUpdate`, {
       method: "post",
       contentType: "application/json",
       headers: { "Authorization": "Bearer " + token },
-      payload: JSON.stringify({ requests: batchRequests }),
+      payload: JSON.stringify(requestBody),
       muteHttpExceptions: true
     });
     if (writeRes.getResponseCode() === 200) {
       return { ok: true, error: "" };
     }
     lastError = `UrlFetchApp (${writeRes.getResponseCode()}): ${writeRes.getContentText()}`;
-    Logger.log("executeSheetsBatchUpdateFast " + lastError);
+    Logger.log("executeSheetsValuesBatchUpdateFast " + lastError);
   } catch (eRestWrite) {
     lastError = eRestWrite.message;
-    Logger.log("executeSheetsBatchUpdateFast exception: " + eRestWrite.message);
+    Logger.log("executeSheetsValuesBatchUpdateFast exception: " + eRestWrite.message);
   }
 
   return { ok: false, error: lastError };
 }
 
 /**
- * อัปเดตคอลัมน์ Products แบบอิสระด้วย Sheets REST API v4 ความเร็วสูง (ยิง batchUpdate รอบเดียวเมื่อมีแคช sheetId+productsCol)
+ * อัปเดตคอลัมน์ Products แบบยิงตรงตามชื่อแท็บ ('3 มค'!H58) ด้วย Sheets Values API v4 รอบเดียว
+ * ใช้แคชถาวรใน PropertiesService + CacheService + Hint จากหน้าเว็บ เพื่อข้ามการอ่านหัวตารางซ้ำ
  * ไม่สร้างโฟลเดอร์ ไม่เปลี่ยนสถานะเป็นเสร็จสิ้น และไม่แก้ฟอนต์/สี/กรอบเซลล์เดิม
  */
 function updateProductsBatch(payload) {
@@ -3143,7 +3286,8 @@ function updateProductsBatch(payload) {
   const verToPut = {};
   let fastWriteAttempted = false;
 
-  // Fast Path: ใช้ CacheService / Hint เพื่อข้าม Spreadsheets.get แล้วยิง batchUpdate รอบเดียว (ลดเวลาจาก ~44s เหลือ ~21s)
+  // Fast Path: หาชื่อแท็บจริง + คอลัมน์ Products จาก CacheService -> PropertiesService (ถาวร) -> Client Hint
+  // แล้วยิง Values.batchUpdate ตรงไปที่ '<ชื่อแท็บ>'!<คอลัมน์><แถว> รอบเดียว (0 การไล่สแกนชีต)
   try {
     const cacheKeys = ["SHEET_IDS_V1"];
     const metaKeyByTrimmed = {};
@@ -3162,17 +3306,21 @@ function updateProductsBatch(payload) {
       } catch (e) {}
     }
 
+    const permMetaMap = getPermanentProductsMetaMap();
     const resolvedMeta = {};
     const missingMetaNames = [];
+    const newlyLearnedFromHint = {};
     let usedCacheOrHint = false;
 
     for (let i = 0; i < targetNames.length; i++) {
       const sName = targetNames[i];
+
+      // 1) CacheService (เร็วที่สุด)
       const rawMeta = cachedBatch[metaKeyByTrimmed[sName]];
       if (rawMeta) {
         try {
           const parsed = JSON.parse(rawMeta);
-          if (parsed && parsed.sheetId !== undefined && parsed.sheetId !== null && parsed.productsCol > 0) {
+          if (parsed && parsed.actualTitle && parsed.productsCol > 0) {
             resolvedMeta[sName] = parsed;
             usedCacheOrHint = true;
             continue;
@@ -3180,14 +3328,33 @@ function updateProductsBatch(payload) {
         } catch (e) {}
       }
 
+      // 2) PropertiesService ถาวร (ไม่หมดอายุหลัง 6 ชม. และอยู่ครบหลัง Deploy ใหม่)
+      const permEntry = permMetaMap[sName];
+      if (permEntry && permEntry.title && permEntry.col > 0) {
+        resolvedMeta[sName] = {
+          actualTitle: permEntry.title,
+          productsCol: permEntry.col,
+          sheetId: permEntry.sheetId,
+        };
+        usedCacheOrHint = true;
+        continue;
+      }
+
+      // 3) Hint จากหน้าเว็บ (task.productsCol) — ใช้ชื่อแท็บตรงๆ ได้ทันทีไม่ต้องหา sheetId
       const hint = hintByTrimmed[sName];
       const idEntry = sheetIdsMap[sName];
-      const resolvedId = (hint && hint.sheetId !== undefined) ? hint.sheetId : idEntry?.sheetId;
-      if (hint && hint.productsCol > 0 && resolvedId !== undefined && resolvedId !== null) {
+      if (hint && hint.productsCol > 0) {
+        const resolvedTitle = idEntry?.title || rawNameByTrimmed[sName] || sName;
+        const resolvedId = (hint.sheetId !== undefined) ? hint.sheetId : idEntry?.sheetId;
         resolvedMeta[sName] = {
-          sheetId: resolvedId,
-          actualTitle: idEntry?.title || rawNameByTrimmed[sName] || sName,
+          actualTitle: resolvedTitle,
           productsCol: hint.productsCol,
+          sheetId: resolvedId,
+        };
+        newlyLearnedFromHint[sName] = {
+          title: resolvedTitle,
+          col: hint.productsCol,
+          ...(resolvedId !== undefined && resolvedId !== null ? { sheetId: resolvedId } : {}),
         };
         usedCacheOrHint = true;
         continue;
@@ -3197,14 +3364,14 @@ function updateProductsBatch(payload) {
     }
 
     if (missingMetaNames.length > 0) {
-      const fetchedMeta = fetchProductsMetaViaApi(ssId, missingMetaNames, sheetIdsMap, scriptCache);
+      const fetchedMeta = fetchProductsColViaValuesApi(ssId, missingMetaNames, sheetIdsMap, scriptCache);
       for (const k in fetchedMeta) {
         resolvedMeta[k] = fetchedMeta[k];
       }
     }
 
-    const buildBatchPayload = function(metaMap) {
-      const batchRequests = [];
+    const buildValuesPayload = function(metaMap) {
+      const valueRanges = [];
       const updatedTasks = [];
       const skippedSheets = [];
       const localVerToPut = {};
@@ -3212,59 +3379,50 @@ function updateProductsBatch(payload) {
       for (let i = 0; i < targetNames.length; i++) {
         const sName = targetNames[i];
         const info = metaMap[sName];
-        if (!info || info.sheetId === undefined || info.sheetId === null || !info.productsCol || info.productsCol <= 0) {
+        if (!info || !info.productsCol || info.productsCol <= 0) {
           skippedSheets.push(sName);
           continue;
         }
-        const productsCol = info.productsCol;
+        const actualTitle = info.actualTitle || sName;
+        const escapedTitle = actualTitle.replace(/'/g, "''");
+        const colLetter = colNumberToLetter(info.productsCol);
         const sheetUpdates = grouped[sName];
+
         for (let j = 0; j < sheetUpdates.length; j++) {
           const u = sheetUpdates[j];
-          const cellValueObj = u.product !== ""
-            ? { userEnteredValue: { stringValue: u.product } }
-            : { userEnteredValue: {} };
-          batchRequests.push({
-            updateCells: {
-              range: {
-                sheetId: info.sheetId,
-                startRowIndex: u.row - 1,
-                endRowIndex: u.row,
-                startColumnIndex: productsCol - 1,
-                endColumnIndex: productsCol
-              },
-              rows: [{ values: [cellValueObj] }],
-              fields: "userEnteredValue"
-            }
+          valueRanges.push({
+            range: `'${escapedTitle}'!${colLetter}${u.row}`,
+            values: [[u.product]],
           });
           updatedTasks.push({
-            sheetName: info.actualTitle || sName,
+            sheetName: actualTitle,
             row: u.row,
             product: u.product,
           });
         }
-        const b64Name = getSafeB64Key((info.actualTitle || sName).trim(), 35);
+        const b64Name = getSafeB64Key(actualTitle.trim(), 35);
         localVerToPut["SHEET_VER_" + b64Name] = nowVerStr;
       }
 
-      return { batchRequests, updatedTasks, skippedSheets, localVerToPut };
+      return { valueRanges, updatedTasks, skippedSheets, localVerToPut };
     };
 
-    let built = buildBatchPayload(resolvedMeta);
+    let built = buildValuesPayload(resolvedMeta);
 
-    if (built.batchRequests.length > 0) {
+    if (built.valueRanges.length > 0) {
       fastWriteAttempted = true;
-      let writeOutcome = executeSheetsBatchUpdateFast(ssId, built.batchRequests);
+      let writeOutcome = executeSheetsValuesBatchUpdateFast(ssId, built.valueRanges);
 
-      // หากยิงด้วยแคช/hint แล้วพัง (เช่น sheetId เปลี่ยน) ให้ล้างแคชแล้วดึงหัวตารางสดใหม่ 1 ครั้งก่อนลองใหม่
+      // หากยิงด้วยแคช/hint แล้วพัง (เช่น ชื่อแท็บมีช่องว่างท้ายหรือตำแหน่งคอลัมน์เปลี่ยน) ให้รีเฟรชหัวตารางสดใหม่ 1 ครั้งแล้วลองใหม่
       if (!writeOutcome.ok && usedCacheOrHint) {
         try {
           const staleKeys = targetNames.map(n => metaKeyByTrimmed[n]);
           scriptCache.removeAll(staleKeys);
         } catch (e) {}
-        const freshMeta = fetchProductsMetaViaApi(ssId, targetNames, {}, scriptCache);
-        built = buildBatchPayload(freshMeta);
-        if (built.batchRequests.length > 0) {
-          writeOutcome = executeSheetsBatchUpdateFast(ssId, built.batchRequests);
+        const freshMeta = fetchProductsColViaValuesApi(ssId, targetNames, {}, scriptCache);
+        built = buildValuesPayload(freshMeta);
+        if (built.valueRanges.length > 0) {
+          writeOutcome = executeSheetsValuesBatchUpdateFast(ssId, built.valueRanges);
         }
       }
 
@@ -3272,6 +3430,21 @@ function updateProductsBatch(payload) {
         try {
           if (Object.keys(built.localVerToPut).length > 0) {
             scriptCache.putAll(built.localVerToPut, 21600);
+          }
+        } catch (e) {}
+        try {
+          if (Object.keys(newlyLearnedFromHint).length > 0) {
+            mergePermanentProductsMetaMap(newlyLearnedFromHint);
+            const hintCacheToPut = {};
+            for (const hk in newlyLearnedFromHint) {
+              const hInfo = newlyLearnedFromHint[hk];
+              hintCacheToPut[metaKeyByTrimmed[hk]] = JSON.stringify({
+                actualTitle: hInfo.title,
+                productsCol: hInfo.col,
+                sheetId: hInfo.sheetId,
+              });
+            }
+            scriptCache.putAll(hintCacheToPut, 21600);
           }
         } catch (e) {}
         return {
@@ -3293,10 +3466,11 @@ function updateProductsBatch(payload) {
     Logger.log("updateProductsBatch fast REST fallback: " + eFast.message);
   }
 
-  // Fallback: ใช้ SpreadsheetApp ตามปกติ (หลีกเลี่ยงการยิง REST ซ้ำอีกถ้า Fast Path ลองยิง batchUpdate แล้วไม่ผ่าน)
+  // Fallback: ใช้ SpreadsheetApp ตามปกติ (หลีกเลี่ยงการยิง REST ซ้ำอีกถ้า Fast Path ลองยิงไปแล้วไม่ผ่าน)
   const ss = getFastActiveSpreadsheet();
   const updatedTasks = [];
   const skippedSheets = [];
+  const fallbackPermUpdates = {};
   let allSheetsCache = null;
 
   for (const sName in grouped) {
@@ -3345,20 +3519,33 @@ function updateProductsBatch(payload) {
       });
     }
 
-    const b64Name = getSafeB64Key(sheet.getName().trim(), 35);
+    const actualName = sheet.getName();
+    const sId = sheet.getSheetId();
+    const b64Name = getSafeB64Key(actualName.trim(), 35);
     verToPut["SHEET_VER_" + b64Name] = nowVerStr;
+    fallbackPermUpdates[actualName.trim()] = {
+      title: actualName,
+      col: colMap.products,
+      sheetId: sId,
+    };
     try {
       scriptCache.put(
         "SHEET_PROD_META_V1_" + b64Name,
         JSON.stringify({
-          sheetId: sheet.getSheetId(),
-          actualTitle: sheet.getName(),
+          sheetId: sId,
+          actualTitle: actualName,
           productsCol: colMap.products,
         }),
         21600
       );
     } catch (e) {}
   }
+
+  try {
+    if (Object.keys(fallbackPermUpdates).length > 0) {
+      mergePermanentProductsMetaMap(fallbackPermUpdates);
+    }
+  } catch (e) {}
 
   try {
     if (Object.keys(verToPut).length > 0) {

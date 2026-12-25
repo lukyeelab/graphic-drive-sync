@@ -329,19 +329,19 @@ export class DriveUploadPool {
     options: DriveUploadPoolOptions = {}
   ) {
     this.callbacks = callbacks;
-    this.maxTotalConcurrency = Math.max(1, options.maxTotalConcurrency ?? 8);
-    this.maxLargeConcurrency = Math.max(1, options.maxLargeConcurrency ?? 3);
-    this.maxSmallConcurrency = Math.max(1, options.maxSmallConcurrency ?? 6);
+    this.maxTotalConcurrency = Math.max(1, options.maxTotalConcurrency ?? 14);
+    this.maxLargeConcurrency = Math.max(1, options.maxLargeConcurrency ?? 4);
+    this.maxSmallConcurrency = Math.max(1, options.maxSmallConcurrency ?? 12);
     this.largeFileThresholdBytes =
       options.largeFileThresholdBytes ?? 50 * 1024 * 1024;
-    this.sessionBatchSize = Math.max(1, options.sessionBatchSize ?? 16);
+    this.sessionBatchSize = Math.max(1, options.sessionBatchSize ?? 20);
     this.maxConcurrentSessionRequests = Math.max(
       1,
       options.maxConcurrentSessionRequests ?? 2
     );
     this.sessionPrefetchBuffer = Math.max(
       this.maxTotalConcurrency,
-      options.sessionPrefetchBuffer ?? 24
+      options.sessionPrefetchBuffer ?? 28
     );
     this.snapshotThrottleMs = options.snapshotThrottleMs ?? 120;
     this.requestSessions = options.requestSessions ?? defaultRequestSessions;

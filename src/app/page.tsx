@@ -577,8 +577,9 @@ export default function HomePage() {
     >
   >(new Map());
   const isProductSaveRunningRef = useRef<boolean>(false);
-  const productSaveStartedAtRef = useRef<number | null>(null);
-  const [productSaveElapsedSec, setProductSaveElapsedSec] = useState<number>(0);
+  const productSaveDeadlineRef = useRef<number | null>(null);
+  const lastProductSaveDurationSecRef = useRef<number>(20);
+  const [productSaveCountdownSec, setProductSaveCountdownSec] = useState<number | null>(null);
   const productNamesMapRef = useRef<Record<string, string>>({});
   const tasksRef = useRef<Task[]>([]);
   const savedBadgeTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -760,12 +761,22 @@ export default function HomePage() {
   const drainProductSaveQueue = async () => {
     if (isProductSaveRunningRef.current) return;
     isProductSaveRunningRef.current = true;
-    productSaveStartedAtRef.current = Date.now();
 
     try {
       while (pendingProductQueueRef.current.size > 0) {
         const batchItems = Array.from(pendingProductQueueRef.current.values());
         pendingProductQueueRef.current.clear();
+
+        const distinctSheetsCount = new Set(
+          batchItems.map((item) => item.sheetName.trim()).filter(Boolean)
+        ).size;
+        const estSec = Math.min(
+          45,
+          Math.max(12, lastProductSaveDurationSecRef.current + (distinctSheetsCount > 1 ? 4 : 0))
+        );
+        const batchStartMs = Date.now();
+        productSaveDeadlineRef.current = batchStartMs + estSec * 1000;
+        setProductSaveCountdownSec(estSec);
 
         const batchKeys = batchItems.map((item) => getTaskKey(item.sheetName, item.row));
         const sentValuesByKey = new Map<string, string>();
@@ -947,6 +958,11 @@ export default function HomePage() {
             return next;
           });
 
+          const actualSec = Math.round((Date.now() - batchStartMs) / 1000);
+          if (actualSec > 0) {
+            lastProductSaveDurationSecRef.current = Math.min(45, Math.max(10, actualSec));
+          }
+
           newlySavedKeys.forEach((k) => {
             if (savedBadgeTimersRef.current[k]) {
               clearTimeout(savedBadgeTimersRef.current[k]);
@@ -996,8 +1012,8 @@ export default function HomePage() {
       }
     } finally {
       isProductSaveRunningRef.current = false;
-      productSaveStartedAtRef.current = null;
-      setProductSaveElapsedSec(0);
+      productSaveDeadlineRef.current = null;
+      setProductSaveCountdownSec(null);
     }
   };
 
@@ -1137,11 +1153,12 @@ export default function HomePage() {
 
   useEffect(() => {
     if (!isSavingAnyProduct) return;
-    const startedAt = productSaveStartedAtRef.current ?? Date.now();
-    productSaveStartedAtRef.current = startedAt;
     const timer = setInterval(() => {
-      setProductSaveElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
-    }, 1000);
+      const deadline = productSaveDeadlineRef.current;
+      if (deadline === null) return;
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setProductSaveCountdownSec((prev) => (prev === remaining ? prev : remaining));
+    }, 500);
     return () => clearInterval(timer);
   }, [isSavingAnyProduct]);
 
@@ -4175,9 +4192,9 @@ export default function HomePage() {
                           <>
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                             <span>
-                              {productSaveElapsedSec >= 5
-                                ? `กำลังบันทึก Products... (${productSaveElapsedSec}วิ)`
-                                : "กำลังบันทึก Products..."}
+                              {productSaveCountdownSec !== null && productSaveCountdownSec > 0
+                                ? `กำลังบันทึก Products... (เหลือ ~${productSaveCountdownSec}วิ)`
+                                : "กำลังยืนยันกับชีต..."}
                             </span>
                           </>
                         ) : (
@@ -4877,9 +4894,9 @@ export default function HomePage() {
                         <>
                           <Loader2 className="w-3.5 h-3.5 animate-spin text-white shrink-0" />
                           <span>
-                            {productSaveElapsedSec >= 5
-                              ? `กำลังบันทึก... (${productSaveElapsedSec}วิ)`
-                              : "กำลังบันทึก..."}
+                            {productSaveCountdownSec !== null && productSaveCountdownSec > 0
+                              ? `กำลังบันทึก... (เหลือ ~${productSaveCountdownSec}วิ)`
+                              : "กำลังยืนยันกับชีต..."}
                           </span>
                         </>
                       ) : (
