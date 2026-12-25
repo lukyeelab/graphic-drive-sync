@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { updateProductsBatchRequestSchema } from "@/lib/validations/task";
+import { invalidateServerTasksCache } from "@/lib/serverTasksCache";
+
+export const maxDuration = 120;
+
+const GAS_PRODUCTS_TIMEOUT_MS = 115_000;
 
 interface GasProductsResponse {
   success?: boolean;
@@ -52,6 +57,7 @@ export async function POST(req: NextRequest) {
         tasks: payload.tasks,
       }),
       redirect: "follow",
+      signal: AbortSignal.timeout(GAS_PRODUCTS_TIMEOUT_MS),
     });
 
     const responseText = await res.text();
@@ -73,6 +79,8 @@ export async function POST(req: NextRequest) {
         if (data.error && !data.message) {
           data.message = data.error;
         }
+      } else if (data && data.success === true) {
+        invalidateServerTasksCache(payload.tasks.map((t) => t.sheetName));
       }
       return NextResponse.json(data);
     } catch {
@@ -91,11 +99,31 @@ export async function POST(req: NextRequest) {
       }
 
       if (responseText.includes("ppConfig") || responseText.includes("<!DOCTYPE html>")) {
+        const bodyMatch = responseText.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+        let detailError = "";
+        if (bodyMatch && bodyMatch[1]) {
+          const stripped = bodyMatch[1]
+            .replace(/<script[\s\S]*?<\/script>/gi, "")
+            .replace(/<style[\s\S]*?<\/style>/gi, "")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (
+            stripped &&
+            (stripped.includes("ข้อมูลที่ป้อน") ||
+              stripped.includes("ข้อผิดพลาด") ||
+              stripped.includes("Exception"))
+          ) {
+            detailError = stripped;
+          }
+        }
+
         return NextResponse.json(
           {
             success: false,
-            message:
-              "Google Apps Script ตอบกลับเป็นหน้า HTML หรือยังเป็นเวอร์ชันเก่า กรุณาคัดลอก Code.gs ล่าสุดแล้วกด Deploy > Manage deployments > Edit > New version",
+            message: detailError
+              ? `ข้อผิดพลาดจาก Google Sheets: ${detailError}`
+              : "Google Apps Script ใช้เวลาประมวลผลนานเกินกำหนด (Timeout) หรือโค้ดใน Apps Script ยังเป็นเวอร์ชันเก่า กรุณาคัดลอก Code.gs ล่าสุดแล้วกด Deploy > Manage deployments > Edit > New version",
           },
           { status: 502 }
         );
@@ -110,10 +138,22 @@ export async function POST(req: NextRequest) {
       );
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : "เกิดข้อผิดพลาดในการบันทึก Products";
-    return NextResponse.json(
-      { success: false, message },
-      { status: 500 }
-    );
+    if (
+      error instanceof Error &&
+      (error.name === "TimeoutError" || error.name === "AbortError")
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message:
+            "หมดเวลารอการตอบกลับจาก Google Sheets (115 วินาที) ข้อมูลอาจถูกบันทึกไปแล้ว กรุณากดรีเฟรชเพื่อตรวจสอบ",
+        },
+        { status: 504 }
+      );
+    }
+
+    const message =
+      error instanceof Error ? error.message : "เกิดข้อผิดพลาดในการบันทึก Products";
+    return NextResponse.json({ success: false, message }, { status: 500 });
   }
 }

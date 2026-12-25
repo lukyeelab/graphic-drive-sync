@@ -413,15 +413,15 @@ export function ProductCombobox({
           className={`w-full px-3 py-1.5 text-xs font-medium focus:bg-white border rounded-xl focus:outline-hidden focus:ring-2 transition-all pr-13 text-[#1C1C1E] placeholder-[#8E8E93] shadow-2xs ${
             saveStatus === "error"
               ? "bg-[#FF3B30]/[0.04] border-[#FF3B30]/50 focus:border-[#FF3B30] focus:ring-[#FF3B30]/20"
-              : saveStatus === "saved"
-              ? "bg-[#34C759]/[0.05] border-[#34C759]/40 focus:border-[#007AFF] focus:ring-[#007AFF]/20"
               : isDirty
               ? "bg-[#007AFF]/[0.05] hover:bg-[#007AFF]/[0.08] border-[#007AFF]/45 focus:border-[#007AFF] focus:ring-[#007AFF]/20"
+              : saveStatus === "saved"
+              ? "bg-[#34C759]/[0.05] border-[#34C759]/40 focus:border-[#007AFF] focus:ring-[#007AFF]/20"
               : "bg-[#767680]/[0.06] hover:bg-[#767680]/[0.1] border-black/[0.06] focus:border-[#007AFF] focus:ring-[#007AFF]/20"
           }`}
         />
 
-        <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+        <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
           {saveStatus === "saving" ? (
             <span
               className="p-0.5 text-[#007AFF]"

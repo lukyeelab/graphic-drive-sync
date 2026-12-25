@@ -8,6 +8,8 @@ export interface TaskItem {
   taskName: string;
   product?: string;
   hasProductsCol?: boolean;
+  sheetId?: number;
+  productsCol?: number;
   uploadUrl: string;
   interFolderUrl?: string;
   hasUploadLink: boolean;

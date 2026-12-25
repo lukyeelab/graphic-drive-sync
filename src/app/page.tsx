@@ -92,6 +92,8 @@ interface Task {
   taskName: string;
   product?: string;
   hasProductsCol?: boolean;
+  sheetId?: number;
+  productsCol?: number;
   uploadUrl: string;
   interFolderUrl?: string;
   hasUploadLink: boolean;
@@ -557,11 +559,37 @@ export default function HomePage() {
   // การยกเลิกสร้างโฟลเดอร์
   const syncAbortControllerRef = useRef<AbortController | null>(null);
 
-  // Refs สำหรับจัดการคลังชื่อ Products และสถานะการบันทึกแบบกดบันทึกเอง
+  // Refs สำหรับจัดการคลังชื่อ Products และสถานะการบันทึกแบบกดบันทึกเอง (มีคิวเรียงลำดับกันยิงชนกัน)
   const productCatalogRef = useRef<Record<string, ProductCatalogRecord>>({});
   const focusedProductKeyRef = useRef<string | null>(null);
   const savingProductKeysRef = useRef<Set<string>>(new Set());
+  const inFlightProductValuesRef = useRef<Map<string, string>>(new Map());
+  const pendingProductQueueRef = useRef<
+    Map<
+      string,
+      {
+        sheetName: string;
+        row: number;
+        product: string;
+        sheetId?: number;
+        productsCol?: number;
+      }
+    >
+  >(new Map());
+  const isProductSaveRunningRef = useRef<boolean>(false);
+  const productSaveStartedAtRef = useRef<number | null>(null);
+  const [productSaveElapsedSec, setProductSaveElapsedSec] = useState<number>(0);
+  const productNamesMapRef = useRef<Record<string, string>>({});
+  const tasksRef = useRef<Task[]>([]);
   const savedBadgeTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+
+  useEffect(() => {
+    productNamesMapRef.current = productNamesMap;
+  }, [productNamesMap]);
+
+  useEffect(() => {
+    tasksRef.current = tasks;
+  }, [tasks]);
 
   // สร้างโฟลเดอร์ล่วงหน้า (Pre-create Date & 9 Categories)
   const [showPrecreateModal, setShowPrecreateModal] = useState<boolean>(false);
@@ -728,167 +756,329 @@ export default function HomePage() {
     return { categorySuggestions, otherSuggestions };
   };
 
-  // บันทึก Products ลง Google Sheets เมื่อผู้ใช้กดปุ่มบันทึกเอง (ไม่สร้างโฟลเดอร์ ไม่เปลี่ยนสถานะเสร็จสิ้น และมี timeout 25s กันหมุนค้าง)
-  const saveProductsBatch = async (
-    items: Array<{ sheetName: string; row: number; product: string }>
-  ) => {
-    const filteredItems = items.filter((item) => {
-      const key = getTaskKey(item.sheetName, item.row);
-      return !savingProductKeysRef.current.has(key);
-    });
-    if (filteredItems.length === 0) return;
+  // บันทึก Products ลง Google Sheets แบบเข้าคิวเรียงลำดับ (กันยิงทับกัน + timeout 110s สำหรับไฟล์ชีตขนาดใหญ่)
+  const drainProductSaveQueue = async () => {
+    if (isProductSaveRunningRef.current) return;
+    isProductSaveRunningRef.current = true;
+    productSaveStartedAtRef.current = Date.now();
 
-    const batchKeys = filteredItems.map((item) => getTaskKey(item.sheetName, item.row));
-    batchKeys.forEach((k) => {
+    try {
+      while (pendingProductQueueRef.current.size > 0) {
+        const batchItems = Array.from(pendingProductQueueRef.current.values());
+        pendingProductQueueRef.current.clear();
+
+        const batchKeys = batchItems.map((item) => getTaskKey(item.sheetName, item.row));
+        const sentValuesByKey = new Map<string, string>();
+        batchItems.forEach((item) => {
+          const k = getTaskKey(item.sheetName, item.row);
+          const cleanVal = item.product.trim();
+          savingProductKeysRef.current.add(k);
+          inFlightProductValuesRef.current.set(k, cleanVal);
+          sentValuesByKey.set(k, cleanVal);
+        });
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 110_000);
+
+        try {
+          const res = await fetch("/api/products", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tasks: batchItems }),
+            signal: controller.signal,
+          });
+
+          const rawText = await res.text();
+          let result: {
+            success?: boolean;
+            message?: string;
+            error?: string;
+            updatedTasks?: Array<{ sheetName: string; row: number; product: string }>;
+            skippedSheets?: string[];
+          } | null = null;
+
+          try {
+            result = JSON.parse(rawText) as {
+              success?: boolean;
+              message?: string;
+              error?: string;
+              updatedTasks?: Array<{ sheetName: string; row: number; product: string }>;
+              skippedSheets?: string[];
+            };
+          } catch {
+            result = null;
+          }
+
+          if (!res.ok || !result || !result.success) {
+            const errMsg =
+              result?.message ||
+              result?.error ||
+              (res.status === 504
+                ? "หมดเวลารอการตอบกลับจาก Google Sheets ข้อมูลอาจถูกบันทึกไปแล้วในชีต กรุณากดรีเฟรชเพื่อตรวจสอบ หรือคลิกเพื่อลองใหม่"
+                : `ไม่สามารถบันทึก Products ได้ (HTTP ${res.status})`);
+
+            setProductSaveStatusMap((prev) => {
+              const next = { ...prev };
+              batchKeys.forEach((k) => {
+                if (!pendingProductQueueRef.current.has(k)) {
+                  next[k] = "error";
+                }
+              });
+              return next;
+            });
+            setProductSaveErrorMap((prev) => {
+              const next = { ...prev };
+              batchKeys.forEach((k) => {
+                if (!pendingProductQueueRef.current.has(k)) {
+                  next[k] = errMsg;
+                }
+              });
+              return next;
+            });
+            continue;
+          }
+
+          const confirmedList = Array.isArray(result.updatedTasks)
+            ? result.updatedTasks
+            : [];
+
+          if (confirmedList.length === 0) {
+            const errMsg =
+              result.message ||
+              "ไม่พบคอลัมน์ Products หรือรายการที่ถูกอัปเดตบน Google Sheets";
+            setProductSaveStatusMap((prev) => {
+              const next = { ...prev };
+              batchKeys.forEach((k) => {
+                if (!pendingProductQueueRef.current.has(k)) {
+                  next[k] = "error";
+                }
+              });
+              return next;
+            });
+            setProductSaveErrorMap((prev) => {
+              const next = { ...prev };
+              batchKeys.forEach((k) => {
+                if (!pendingProductQueueRef.current.has(k)) {
+                  next[k] = errMsg;
+                }
+              });
+              return next;
+            });
+            continue;
+          }
+
+          // 1. อัปเดตเฉพาะช่อง product ใน IndexedDB (ไม่แตะต้อง status / uploadUrl / isCompleted)
+          await patchProductsInIndexedDB(confirmedList);
+
+          // 2. อัปเดตใน clientSheetCacheRef.current ทันที
+          confirmedList.forEach((u) => {
+            const sName = u.sheetName.trim();
+            const cachedList =
+              clientSheetCacheRef.current[sName] ||
+              clientSheetCacheRef.current[u.sheetName];
+            if (cachedList) {
+              const targetKey = clientSheetCacheRef.current[sName]
+                ? sName
+                : u.sheetName;
+              clientSheetCacheRef.current[targetKey] = cachedList.map((t) =>
+                Number(t.row) === Number(u.row) ? { ...t, product: u.product } : t
+              );
+            }
+          });
+
+          // 3. อัปเดตใน tasks state (เฉพาะ product)
+          setTasks((prevTasks) => {
+            const nextTasks = prevTasks.map((t) => {
+              const matched = confirmedList.find(
+                (u) =>
+                  u.sheetName.trim() === t.sheetName.trim() &&
+                  Number(u.row) === Number(t.row)
+              );
+              return matched ? { ...t, product: matched.product } : t;
+            });
+            tasksRef.current = nextTasks;
+            return nextTasks;
+          });
+
+          // 4. อัปเดตคลังชื่อ Products เพื่อให้แถวถัดไปเห็นตัวเลือกใหม่ทันทีใน 0ms
+          refreshProductCatalogFromCache();
+
+          const confirmedByKey = new Map<string, string>();
+          confirmedList.forEach((u) => {
+            confirmedByKey.set(getTaskKey(u.sheetName, u.row), (u.product || "").trim());
+          });
+
+          const newlySavedKeys: string[] = [];
+
+          setProductSaveErrorMap((prev) => {
+            const next = { ...prev };
+            batchKeys.forEach((k) => {
+              if (pendingProductQueueRef.current.has(k)) return;
+              if (confirmedByKey.has(k)) {
+                delete next[k];
+              } else {
+                next[k] = "ไม่สามารถบันทึกช่องนี้ได้ (อาจไม่พบคอลัมน์ Products ในแผ่นงานนี้)";
+              }
+            });
+            return next;
+          });
+
+          setProductSaveStatusMap((prev) => {
+            const next = { ...prev };
+            batchKeys.forEach((k) => {
+              if (pendingProductQueueRef.current.has(k)) {
+                next[k] = "saving";
+                return;
+              }
+              if (confirmedByKey.has(k)) {
+                const currentTyped = (productNamesMapRef.current[k] ?? "").trim();
+                const sentVal = sentValuesByKey.get(k) ?? "";
+                if (currentTyped !== sentVal) {
+                  // ผู้ใช้พิมพ์ค่าใหม่ระหว่างกำลังบันทึก -> ล้างสถานะ saving ให้ขึ้นปุ่มบันทึกสีฟ้าทันที
+                  delete next[k];
+                } else {
+                  next[k] = "saved";
+                  newlySavedKeys.push(k);
+                }
+              } else {
+                next[k] = "error";
+              }
+            });
+            return next;
+          });
+
+          newlySavedKeys.forEach((k) => {
+            if (savedBadgeTimersRef.current[k]) {
+              clearTimeout(savedBadgeTimersRef.current[k]);
+            }
+            savedBadgeTimersRef.current[k] = setTimeout(() => {
+              setProductSaveStatusMap((prev) => {
+                if (prev[k] !== "saved") return prev;
+                const next = { ...prev };
+                delete next[k];
+                return next;
+              });
+              delete savedBadgeTimersRef.current[k];
+            }, 2200);
+          });
+        } catch (err) {
+          const errMsg =
+            err instanceof Error && err.name === "AbortError"
+              ? "หมดเวลารอการตอบกลับจาก Google Sheets (110 วินาที) ข้อมูลอาจถูกบันทึกไปแล้วในชีต กรุณากดรีเฟรชเพื่อตรวจสอบ หรือคลิกเพื่อลองใหม่"
+              : err instanceof Error
+              ? err.message
+              : "เกิดข้อผิดพลาดในการเชื่อมต่อ";
+          setProductSaveStatusMap((prev) => {
+            const next = { ...prev };
+            batchKeys.forEach((k) => {
+              if (!pendingProductQueueRef.current.has(k)) {
+                next[k] = "error";
+              }
+            });
+            return next;
+          });
+          setProductSaveErrorMap((prev) => {
+            const next = { ...prev };
+            batchKeys.forEach((k) => {
+              if (!pendingProductQueueRef.current.has(k)) {
+                next[k] = errMsg;
+              }
+            });
+            return next;
+          });
+        } finally {
+          clearTimeout(timeoutId);
+          batchKeys.forEach((k) => {
+            savingProductKeysRef.current.delete(k);
+            inFlightProductValuesRef.current.delete(k);
+          });
+        }
+      }
+    } finally {
+      isProductSaveRunningRef.current = false;
+      productSaveStartedAtRef.current = null;
+      setProductSaveElapsedSec(0);
+    }
+  };
+
+  const saveProductsBatch = async (
+    items: Array<{
+      sheetName: string;
+      row: number;
+      product: string;
+      sheetId?: number;
+      productsCol?: number;
+    }>
+  ) => {
+    if (!items || items.length === 0) return;
+
+    const tasksByKey = new Map<string, Task>();
+    for (const t of tasksRef.current) {
+      tasksByKey.set(getTaskKey(t.sheetName, t.row), t);
+    }
+
+    const queuedKeys: string[] = [];
+    for (const item of items) {
+      const key = getTaskKey(item.sheetName, item.row);
+      const cleanVal = (item.product || "").trim();
+
+      if (
+        savingProductKeysRef.current.has(key) &&
+        inFlightProductValuesRef.current.get(key) === cleanVal &&
+        !pendingProductQueueRef.current.has(key)
+      ) {
+        continue;
+      }
+
+      const matchedTask = tasksByKey.get(key);
+      const sheetId =
+        typeof item.sheetId === "number"
+          ? item.sheetId
+          : typeof matchedTask?.sheetId === "number"
+          ? matchedTask.sheetId
+          : undefined;
+      const productsCol =
+        typeof item.productsCol === "number"
+          ? item.productsCol
+          : typeof matchedTask?.productsCol === "number"
+          ? matchedTask.productsCol
+          : undefined;
+
+      pendingProductQueueRef.current.set(key, {
+        sheetName: item.sheetName,
+        row: item.row,
+        product: cleanVal,
+        ...(sheetId !== undefined ? { sheetId } : {}),
+        ...(productsCol !== undefined ? { productsCol } : {}),
+      });
+      queuedKeys.push(key);
+    }
+
+    if (queuedKeys.length === 0) return;
+
+    queuedKeys.forEach((k) => {
       if (savedBadgeTimersRef.current[k]) {
         clearTimeout(savedBadgeTimersRef.current[k]);
         delete savedBadgeTimersRef.current[k];
       }
-      savingProductKeysRef.current.add(k);
     });
 
     setProductSaveStatusMap((prev) => {
       const next = { ...prev };
-      batchKeys.forEach((k) => {
+      queuedKeys.forEach((k) => {
         next[k] = "saving";
       });
       return next;
     });
     setProductSaveErrorMap((prev) => {
       const next = { ...prev };
-      batchKeys.forEach((k) => {
+      queuedKeys.forEach((k) => {
         delete next[k];
       });
       return next;
     });
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
-
-    try {
-      const res = await fetch("/api/products", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tasks: filteredItems }),
-        signal: controller.signal,
-      });
-
-      const result = (await res.json()) as {
-        success?: boolean;
-        message?: string;
-        error?: string;
-        updatedTasks?: Array<{ sheetName: string; row: number; product: string }>;
-      };
-
-      if (!result.success) {
-        const errMsg = result.message || result.error || "ไม่สามารถบันทึก Products ได้";
-        setProductSaveStatusMap((prev) => {
-          const next = { ...prev };
-          batchKeys.forEach((k) => {
-            next[k] = "error";
-          });
-          return next;
-        });
-        setProductSaveErrorMap((prev) => {
-          const next = { ...prev };
-          batchKeys.forEach((k) => {
-            next[k] = errMsg;
-          });
-          return next;
-        });
-        return;
-      }
-
-      const confirmedList =
-        Array.isArray(result.updatedTasks) && result.updatedTasks.length > 0
-          ? result.updatedTasks
-          : filteredItems;
-
-      // 1. อัปเดตเฉพาะช่อง product ใน IndexedDB (ไม่แตะต้อง status / uploadUrl / isCompleted)
-      await patchProductsInIndexedDB(confirmedList);
-
-      // 2. อัปเดตใน clientSheetCacheRef.current ทันที
-      confirmedList.forEach((u) => {
-        const sName = u.sheetName.trim();
-        const cachedList = clientSheetCacheRef.current[sName] || clientSheetCacheRef.current[u.sheetName];
-        if (cachedList) {
-          const targetKey = clientSheetCacheRef.current[sName] ? sName : u.sheetName;
-          clientSheetCacheRef.current[targetKey] = cachedList.map((t) =>
-            Number(t.row) === Number(u.row) ? { ...t, product: u.product } : t
-          );
-        }
-      });
-
-      // 3. อัปเดตใน tasks state (เฉพาะ product)
-      setTasks((prevTasks) =>
-        prevTasks.map((t) => {
-          const matched = confirmedList.find(
-            (u) => u.sheetName.trim() === t.sheetName.trim() && Number(u.row) === Number(t.row)
-          );
-          return matched ? { ...t, product: matched.product } : t;
-        })
-      );
-
-      // 4. อัปเดตคลังชื่อ Products เพื่อให้แถวถัดไปเห็นตัวเลือกใหม่ทันทีใน 0ms
-      refreshProductCatalogFromCache();
-
-      setProductSaveErrorMap((prev) => {
-        const next = { ...prev };
-        batchKeys.forEach((k) => {
-          delete next[k];
-        });
-        return next;
-      });
-
-      setProductSaveStatusMap((prev) => {
-        const next = { ...prev };
-        batchKeys.forEach((k) => {
-          next[k] = "saved";
-        });
-        return next;
-      });
-
-      batchKeys.forEach((k) => {
-        if (savedBadgeTimersRef.current[k]) {
-          clearTimeout(savedBadgeTimersRef.current[k]);
-        }
-        savedBadgeTimersRef.current[k] = setTimeout(() => {
-          setProductSaveStatusMap((prev) => {
-            if (prev[k] !== "saved") return prev;
-            const next = { ...prev };
-            delete next[k];
-            return next;
-          });
-          delete savedBadgeTimersRef.current[k];
-        }, 2200);
-      });
-    } catch (err) {
-      const errMsg =
-        err instanceof Error && err.name === "AbortError"
-          ? "หมดเวลารอการตอบกลับจาก Google Sheets (25 วินาที) กรุณาลองกดบันทึกอีกครั้ง"
-          : err instanceof Error
-          ? err.message
-          : "เกิดข้อผิดพลาดในการเชื่อมต่อ";
-      setProductSaveStatusMap((prev) => {
-        const next = { ...prev };
-        batchKeys.forEach((k) => {
-          next[k] = "error";
-        });
-        return next;
-      });
-      setProductSaveErrorMap((prev) => {
-        const next = { ...prev };
-        batchKeys.forEach((k) => {
-          next[k] = errMsg;
-        });
-        return next;
-      });
-    } finally {
-      clearTimeout(timeoutId);
-      batchKeys.forEach((k) => {
-        savingProductKeysRef.current.delete(k);
-      });
-    }
+    await drainProductSaveQueue();
   };
 
   const handleProductFocusChange = (key: string, focused: boolean) => {
@@ -914,6 +1104,8 @@ export default function HomePage() {
         sheetName: task.sheetName,
         row: task.row,
         product: cleanVal,
+        sheetId: task.sheetId,
+        productsCol: task.productsCol,
       },
     ]);
   };
@@ -942,6 +1134,16 @@ export default function HomePage() {
     () => Object.values(productSaveStatusMap).some((s) => s === "saving"),
     [productSaveStatusMap]
   );
+
+  useEffect(() => {
+    if (!isSavingAnyProduct) return;
+    const startedAt = productSaveStartedAtRef.current ?? Date.now();
+    productSaveStartedAtRef.current = startedAt;
+    const timer = setInterval(() => {
+      setProductSaveElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isSavingAnyProduct]);
 
   const cleanStatus = (status?: string): string => {
     if (!status) return "";
@@ -1203,6 +1405,12 @@ export default function HomePage() {
       };
     });
 
+    const prevSavedProductByKey: Record<string, string> = {};
+    tasksRef.current.forEach((t) => {
+      prevSavedProductByKey[getTaskKey(t.sheetName, t.row)] = (t.product || "").trim();
+    });
+
+    tasksRef.current = loadedTasks;
     setTasks(loadedTasks);
 
     const nameMap: Record<string, string> = {};
@@ -1229,18 +1437,59 @@ export default function HomePage() {
 
     // อัปเดต State ตรงตามข้อมูลสดจริงจาก Google Sheets ทันที (ไม่เลือกงานค้างเองอัตโนมัติ ให้ผู้ใช้เป็นผู้เลือก)
     setTaskNamesMap(nameMap);
-    setProductNamesMap((prev) => {
-      const merged = { ...prodMap };
-      Object.keys(prev).forEach((k) => {
-        if (
-          focusedProductKeyRef.current === k ||
-          savingProductKeysRef.current.has(k)
-        ) {
-          merged[k] = prev[k];
-        }
-      });
-      return merged;
+    const prevProductMap = productNamesMapRef.current;
+    const mergedProdMap = { ...prodMap };
+    Object.keys(prevProductMap).forEach((k) => {
+      const prevVal = prevProductMap[k];
+      const prevSaved = prevSavedProductByKey[k] ?? "";
+      const hasUnsavedLocalEdit =
+        k in prodMap &&
+        prevVal.trim() !== prevSaved &&
+        prodMap[k] === prevSaved;
+
+      if (
+        focusedProductKeyRef.current === k ||
+        savingProductKeysRef.current.has(k) ||
+        pendingProductQueueRef.current.has(k) ||
+        hasUnsavedLocalEdit
+      ) {
+        mergedProdMap[k] = prevVal;
+      }
     });
+    productNamesMapRef.current = mergedProdMap;
+    setProductNamesMap(mergedProdMap);
+
+    // หากข้อมูลจาก Google Sheets ล่าสุดตรงกับค่าที่ผู้ใช้ใส่ไว้แล้ว ให้ล้างสถานะ error ค้างออกอัตโนมัติ
+    const reconciledErrorKeys: string[] = [];
+    Object.keys(prodMap).forEach((k) => {
+      if (prodMap[k] === (mergedProdMap[k] ?? "").trim()) {
+        reconciledErrorKeys.push(k);
+      }
+    });
+    if (reconciledErrorKeys.length > 0) {
+      setProductSaveStatusMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        reconciledErrorKeys.forEach((k) => {
+          if (next[k] === "error") {
+            delete next[k];
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
+      setProductSaveErrorMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        reconciledErrorKeys.forEach((k) => {
+          if (k in next) {
+            delete next[k];
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
+    }
     setSelectedTaskKeys([]);
     setFolderLinksMap(incomingLinks);
   };
@@ -3049,6 +3298,37 @@ export default function HomePage() {
             })
           );
 
+          // ล้างสถานะ error ค้างของ Products สำหรับแถวที่ถูกบันทึกร่วมกับการสร้างโฟลเดอร์แล้ว
+          const syncedProductKeys = (
+            result.updatedTasks as Array<{ sheetName: string; row: number; product?: unknown }>
+          )
+            .filter((u) => typeof u.product === "string")
+            .map((u) => getTaskKey(u.sheetName, u.row));
+          if (syncedProductKeys.length > 0) {
+            setProductSaveStatusMap((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              syncedProductKeys.forEach((k: string) => {
+                if (next[k] === "error") {
+                  delete next[k];
+                  changed = true;
+                }
+              });
+              return changed ? next : prev;
+            });
+            setProductSaveErrorMap((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              syncedProductKeys.forEach((k: string) => {
+                if (k in next) {
+                  delete next[k];
+                  changed = true;
+                }
+              });
+              return changed ? next : prev;
+            });
+          }
+
           // นำงานที่เสร็จแล้วออกจากรายการที่เลือก
           setSelectedTaskKeys((prev) => prev.filter((k) => !keysToSync.includes(k)));
         }
@@ -3894,7 +4174,11 @@ export default function HomePage() {
                         {isSavingDateProducts ? (
                           <>
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span>กำลังบันทึก Products...</span>
+                            <span>
+                              {productSaveElapsedSec >= 5
+                                ? `กำลังบันทึก Products... (${productSaveElapsedSec}วิ)`
+                                : "กำลังบันทึก Products..."}
+                            </span>
                           </>
                         ) : (
                           <>
@@ -4145,10 +4429,28 @@ export default function HomePage() {
                                     saveError={productSaveErrorMap[key]}
                                     ariaLabel={`Products แถวที่ ${task.row} หมวด ${task.category}`}
                                     onChange={(nextVal) => {
+                                      productNamesMapRef.current = {
+                                        ...productNamesMapRef.current,
+                                        [key]: nextVal,
+                                      };
                                       setProductNamesMap((prev) => ({
                                         ...prev,
                                         [key]: nextVal,
                                       }));
+                                      if (productSaveStatusMap[key] === "error") {
+                                        setProductSaveStatusMap((prev) => {
+                                          if (prev[key] !== "error") return prev;
+                                          const next = { ...prev };
+                                          delete next[key];
+                                          return next;
+                                        });
+                                        setProductSaveErrorMap((prev) => {
+                                          if (!(key in prev)) return prev;
+                                          const next = { ...prev };
+                                          delete next[key];
+                                          return next;
+                                        });
+                                      }
                                     }}
                                     onCommit={(nextVal, forceRetry) => {
                                       handleSaveSingleProduct(task, nextVal, forceRetry);
@@ -4574,7 +4876,11 @@ export default function HomePage() {
                       {isSavingAnyProduct ? (
                         <>
                           <Loader2 className="w-3.5 h-3.5 animate-spin text-white shrink-0" />
-                          <span>กำลังบันทึก...</span>
+                          <span>
+                            {productSaveElapsedSec >= 5
+                              ? `กำลังบันทึก... (${productSaveElapsedSec}วิ)`
+                              : "กำลังบันทึก..."}
+                          </span>
                         </>
                       ) : (
                         <>

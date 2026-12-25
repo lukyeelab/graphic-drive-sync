@@ -30,10 +30,15 @@ export const updateProductItemSchema = z.object({
   sheetName: z.string().min(1, "กรุณาระบุชื่อแผ่นงาน"),
   row: z.number().int().positive("หมายเลขแถวต้องเป็นจำนวนเต็มบวก"),
   product: z.string().max(500, "ชื่อโปรดักส์ยาวเกินไป").default(""),
+  sheetId: z.number().int().nonnegative().optional(),
+  productsCol: z.number().int().positive().max(100).optional(),
 });
 
 export const updateProductsBatchRequestSchema = z.object({
-  tasks: z.array(updateProductItemSchema).min(1, "กรุณาระบุรายการอย่างน้อย 1 แถว"),
+  tasks: z
+    .array(updateProductItemSchema)
+    .min(1, "กรุณาระบุรายการอย่างน้อย 1 แถว")
+    .max(200, "ส่งบันทึก Products ได้สูงสุด 200 รายการต่อครั้ง"),
 });
 
 export const uploadSessionFileSchema = z.object({

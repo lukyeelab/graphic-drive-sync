@@ -1,13 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getTasksQuerySchema } from "@/lib/validations/task";
-
-interface CacheEntry {
-  data: any;
-  timestamp: number;
-}
-
-const serverTasksCache = new Map<string, CacheEntry>();
-const CACHE_TTL_MS = 15000; // แคชฝั่งเซิร์ฟเวอร์ 15 วินาทีเพื่อป้องกันยิงซ้ำติดๆ กัน แต่รับประกันความสดใหม่ Realtime
+import {
+  serverTasksCache,
+  SERVER_TASKS_CACHE_TTL_MS,
+} from "@/lib/serverTasksCache";
 
 // ฟังก์ชันจัดเรียงแท็บวันที่ (เช่น 15 พย -> 1 พย -> 31 ตค -> 1 ตค)
 function sortThaiDateSheets(sheets: string[]): string[] {
@@ -270,7 +266,7 @@ export async function GET(req: NextRequest) {
     const cacheKey = `tasks_${[...requestedSheets].sort().join(",")}_${assignee || "ALL"}_${pendingOnly}`;
     const cachedEntry = serverTasksCache.get(cacheKey);
 
-    if (!isForce && !knownHashes && cachedEntry && Date.now() - cachedEntry.timestamp < CACHE_TTL_MS) {
+    if (!isForce && !knownHashes && cachedEntry && Date.now() - cachedEntry.timestamp < SERVER_TASKS_CACHE_TTL_MS) {
       return NextResponse.json(cachedEntry.data);
     }
 

@@ -1397,11 +1397,31 @@ function getMonthlyRootFolders(sheet) {
   return { thFolder: thFolder, interFolder: interFolder };
 }
 
+function cacheSheetIdsFromProperties(sheetsList) {
+  if (!Array.isArray(sheetsList) || sheetsList.length === 0) return;
+  try {
+    const idMap = {};
+    for (let i = 0; i < sheetsList.length; i++) {
+      const props = sheetsList[i] && sheetsList[i].properties ? sheetsList[i].properties : null;
+      if (!props || !props.title) continue;
+      const trimmed = props.title.trim();
+      if (trimmed === "TEM") continue;
+      if (props.sheetId !== undefined && props.sheetId !== null) {
+        idMap[trimmed] = { sheetId: props.sheetId, title: props.title };
+      }
+    }
+    if (Object.keys(idMap).length > 0) {
+      CacheService.getScriptCache().put("SHEET_IDS_V1", JSON.stringify(idMap), 21600);
+    }
+  } catch (e) {}
+}
+
 function fetchSheetNamesViaApiFast(spreadsheetId) {
   if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && typeof Sheets.Spreadsheets.get === "function") {
     try {
-      const res = Sheets.Spreadsheets.get(spreadsheetId, { fields: "sheets.properties.title" });
+      const res = Sheets.Spreadsheets.get(spreadsheetId, { fields: "sheets.properties(sheetId,title)" });
       if (res && res.sheets) {
+        cacheSheetIdsFromProperties(res.sheets);
         return res.sheets.map(s => s.properties.title).filter(n => n.trim() !== "TEM");
       }
     } catch (e) {}
@@ -1409,7 +1429,7 @@ function fetchSheetNamesViaApiFast(spreadsheetId) {
 
   try {
     const token = getFastOAuthToken();
-    const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties.title`;
+    const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties(sheetId,title)`;
     const res = UrlFetchApp.fetch(apiUrl, {
       method: "get",
       headers: { "Authorization": "Bearer " + token },
@@ -1418,12 +1438,26 @@ function fetchSheetNamesViaApiFast(spreadsheetId) {
     if (res.getResponseCode() === 200) {
       const data = JSON.parse(res.getContentText());
       if (data && data.sheets) {
+        cacheSheetIdsFromProperties(data.sheets);
         return data.sheets.map(s => s.properties.title).filter(n => n.trim() !== "TEM");
       }
     }
   } catch (e) {}
 
   const allSheets = getFastActiveSpreadsheet().getSheets();
+  try {
+    const idMap = {};
+    for (let i = 0; i < allSheets.length; i++) {
+      const title = allSheets[i].getName();
+      const trimmed = title.trim();
+      if (trimmed !== "TEM") {
+        idMap[trimmed] = { sheetId: allSheets[i].getSheetId(), title: title };
+      }
+    }
+    if (Object.keys(idMap).length > 0) {
+      CacheService.getScriptCache().put("SHEET_IDS_V1", JSON.stringify(idMap), 21600);
+    }
+  } catch (e) {}
   return allSheets.map(s => s.getName()).filter(n => n.trim() !== "TEM");
 }
 
@@ -1845,7 +1879,7 @@ function fetchSheetsValuesAndChecksumFast(spreadsheetId, sheetNames) {
 function fetchSheetsLinksGridDataFast(spreadsheetId, sheetRequests) {
   if (!sheetRequests || sheetRequests.length === 0) return null;
   const startRow = CONFIG.DATA_START_ROW; // แถวที่ 4
-  const fields = "sheets(properties(title),merges,data(rowData(values(formattedValue,hyperlink,note,userEnteredValue(formulaValue),textFormatRuns(format(link(uri))),chipRuns))))";
+  const fields = "sheets(properties(sheetId,title),merges,data(rowData(values(formattedValue,hyperlink,note,userEnteredValue(formulaValue),textFormatRuns(format(link(uri))),chipRuns))))";
 
   const buildReqRange = function(req) {
     const startL = req.startColLetter || "D";
@@ -2072,7 +2106,7 @@ function fastFormatPresentationUrl(rawUrl) {
  * สร้างรายการงานของแผ่นงานจากตารางข้อความดิบ (valuesRows C4:P) ผสานกับข้อมูลลิงก์อัปงานและใบบรีฟ (colFRowData D4:F)
  * รองรับ Merged Ranges จริงจาก Google Sheets API (แก้ปัญหา merge คอลัมน์ D เหลื่อมแถว เช่น D54:D59 vs C55:C59)
  */
-function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData, colMap, gridStartCol, sheetMerges) {
+function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData, colMap, gridStartCol, sheetMerges, sheetId) {
   const parsedSheetTasks = [];
   const totalRows = Math.max(valuesRows ? valuesRows.length : 0, colFRowData ? colFRowData.length : 0);
   const map = colMap || getDefaultColumnMap();
@@ -2258,6 +2292,8 @@ function buildSheetTasksFromHybridData(sheetName, valuesRows, colFRowData, colMa
       taskName: uploadCellText,
       product: productVal,
       hasProductsCol: hasProductsCol,
+      sheetId: (sheetId !== undefined && sheetId !== null) ? sheetId : undefined,
+      productsCol: hasProductsCol ? map.products : undefined,
       uploadUrl: uploadUrl,
       interFolderUrl: interFolderUrl,
       hasUploadLink: !!uploadUrl,
@@ -2527,9 +2563,17 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
 
     const apiData = fetchSheetsLinksGridDataFast(ssId, sheetRequests);
     const cacheToPut = {};
+    const prodMetaToPut = {};
+
+    let cachedSheetIdsMap = {};
+    try {
+      const rawIds = scriptCache.get("SHEET_IDS_V1");
+      if (rawIds) cachedSheetIdsMap = JSON.parse(rawIds) || {};
+    } catch (e) {}
 
     const gridByTitle = {};
     const mergesByTitle = {};
+    const sheetIdByTitle = {};
     if (apiData && apiData.sheets && apiData.sheets.length > 0) {
       for (let sIdx = 0; sIdx < apiData.sheets.length; sIdx++) {
         const sheetObj = apiData.sheets[sIdx];
@@ -2537,10 +2581,15 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
         if (!title) continue;
         const rowData = sheetObj.data?.[0]?.rowData || [];
         const merges = sheetObj.merges || [];
+        const sId = sheetObj.properties?.sheetId;
         gridByTitle[title] = rowData;
         gridByTitle[title.trim()] = rowData;
         mergesByTitle[title] = merges;
         mergesByTitle[title.trim()] = merges;
+        if (sId !== undefined && sId !== null) {
+          sheetIdByTitle[title] = sId;
+          sheetIdByTitle[title.trim()] = sId;
+        }
       }
     }
 
@@ -2549,11 +2598,26 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
       const vRows = (liveValuesMap && liveValuesMap[sName]) ? liveValuesMap[sName] : [];
       const colMap = sheetRequests[i].colMap;
       const hasGridData = gridByTitle[sName] !== undefined || gridByTitle[sName.trim()] !== undefined;
+      const resolvedSheetId =
+        sheetIdByTitle[sName] !== undefined
+          ? sheetIdByTitle[sName]
+          : sheetIdByTitle[sName.trim()] !== undefined
+          ? sheetIdByTitle[sName.trim()]
+          : cachedSheetIdsMap[sName.trim()]?.sheetId;
+
+      if (colMap.products && colMap.products > 0 && resolvedSheetId !== undefined && resolvedSheetId !== null) {
+        const metaKey = "SHEET_PROD_META_V1_" + getSafeB64Key(sName.trim(), 35);
+        prodMetaToPut[metaKey] = JSON.stringify({
+          sheetId: resolvedSheetId,
+          actualTitle: sName,
+          productsCol: colMap.products,
+        });
+      }
 
       if (hasGridData) {
         const fRows = gridByTitle[sName] !== undefined ? gridByTitle[sName] : gridByTitle[sName.trim()];
         const sheetMerges = mergesByTitle[sName] !== undefined ? mergesByTitle[sName] : (mergesByTitle[sName.trim()] || []);
-        const parsedSheetTasks = buildSheetTasksFromHybridData(sName, vRows, fRows, colMap, sheetRequests[i].startCol, sheetMerges);
+        const parsedSheetTasks = buildSheetTasksFromHybridData(sName, vRows, fRows, colMap, sheetRequests[i].startCol, sheetMerges, resolvedSheetId);
         sheetsTasksMap[sName] = parsedSheetTasks;
         const cKey = cacheKeyMap[sName];
         if (cKey) {
@@ -2564,11 +2628,17 @@ function getStaffTasks(assignee, targetSheet, pendingOnly, force, knownHashesJso
         }
       } else {
         // หากดึง Grid/Links ไม่สำเร็จ ห้ามส่ง checksum และห้ามแคชผลที่ไม่มีลิงก์ เพื่อไม่ให้ IndexedDB ติดค่าเสียถาวร
-        sheetsTasksMap[sName] = buildSheetTasksFromHybridData(sName, vRows, [], colMap, sheetRequests[i].startCol, []);
+        sheetsTasksMap[sName] = buildSheetTasksFromHybridData(sName, vRows, [], colMap, sheetRequests[i].startCol, [], resolvedSheetId);
         delete sheetCompositeHashMap[sName];
         delete sheetCompositeHashMap[sName.trim()];
       }
     }
+
+    try {
+      if (Object.keys(prodMetaToPut).length > 0) {
+        scriptCache.putAll(prodMetaToPut, 21600);
+      }
+    } catch (e) {}
 
     try {
       if (Object.keys(cacheToPut).length > 0) {
@@ -2886,8 +2956,136 @@ function writeProductsBatchToSheet(spreadsheetId, sheet, updates, colMap) {
   };
 }
 
+function fetchProductsMetaViaApi(ssId, targetTrimmedNames, sheetIdsMap, scriptCache) {
+  const resolved = {};
+  if (!Array.isArray(targetTrimmedNames) || targetTrimmedNames.length === 0) {
+    return resolved;
+  }
+
+  let activeIdsMap = sheetIdsMap || {};
+  const needsIdsRefresh = targetTrimmedNames.some(n => !activeIdsMap[n] || !activeIdsMap[n].title);
+  if (needsIdsRefresh) {
+    try {
+      fetchSheetNamesViaApiFast(ssId);
+      const refreshedRaw = scriptCache.get("SHEET_IDS_V1");
+      if (refreshedRaw) {
+        activeIdsMap = JSON.parse(refreshedRaw) || activeIdsMap;
+      }
+    } catch (e) {
+      Logger.log("fetchProductsMetaViaApi refresh SHEET_IDS_V1 error: " + e.message);
+    }
+  }
+
+  const actualTitlesToFetch = [];
+  for (let i = 0; i < targetTrimmedNames.length; i++) {
+    const trimmed = targetTrimmedNames[i];
+    const actualTitle = activeIdsMap[trimmed]?.title;
+    if (actualTitle) {
+      actualTitlesToFetch.push(actualTitle);
+    } else {
+      actualTitlesToFetch.push(trimmed);
+    }
+  }
+
+  const fields = "sheets(properties(sheetId,title),data(rowData(values(formattedValue))))";
+  const ranges = actualTitlesToFetch.map(t => `'${t.replace(/'/g, "''")}'!C2:T3`);
+  let metaData = null;
+
+  if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && typeof Sheets.Spreadsheets.get === "function") {
+    try {
+      metaData = Sheets.Spreadsheets.get(ssId, { ranges: ranges, fields: fields });
+    } catch (eAdvMeta) {
+      Logger.log("fetchProductsMetaViaApi Advanced Service error: " + eAdvMeta.message);
+    }
+  }
+
+  if (!metaData) {
+    try {
+      const token = getFastOAuthToken();
+      const rangesParam = ranges.map(r => `ranges=${encodeURIComponent(r)}`).join("&");
+      const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${ssId}?${rangesParam}&fields=${encodeURI(fields)}`;
+      const res = UrlFetchApp.fetch(apiUrl, {
+        method: "get",
+        headers: { "Authorization": "Bearer " + token },
+        muteHttpExceptions: true
+      });
+      if (res.getResponseCode() === 200) {
+        metaData = JSON.parse(res.getContentText());
+      } else {
+        Logger.log("fetchProductsMetaViaApi UrlFetchApp (" + res.getResponseCode() + "): " + res.getContentText());
+      }
+    } catch (eRestMeta) {
+      Logger.log("fetchProductsMetaViaApi UrlFetchApp exception: " + eRestMeta.message);
+    }
+  }
+
+  if (metaData && Array.isArray(metaData.sheets) && metaData.sheets.length > 0) {
+    const metaToCache = {};
+    for (let i = 0; i < metaData.sheets.length; i++) {
+      const sh = metaData.sheets[i];
+      const actualTitle = sh.properties?.title || "";
+      const sheetId = sh.properties?.sheetId;
+      if (!actualTitle || sheetId === undefined || sheetId === null) continue;
+      const rowData = sh.data?.[0]?.rowData || [];
+      const headerRows = rowData.map(r => (r.values || []).map(v => v.formattedValue || ""));
+      const colMap = detectSheetColumnMapFromRows(headerRows, 3);
+      const productsCol = colMap.products && colMap.products > 0 ? colMap.products : 0;
+      const trimmed = actualTitle.trim();
+      resolved[trimmed] = {
+        actualTitle: actualTitle,
+        sheetId: sheetId,
+        productsCol: productsCol,
+      };
+      if (productsCol > 0) {
+        metaToCache["SHEET_PROD_META_V1_" + getSafeB64Key(trimmed, 35)] = JSON.stringify(resolved[trimmed]);
+      }
+    }
+    try {
+      if (Object.keys(metaToCache).length > 0) {
+        scriptCache.putAll(metaToCache, 21600);
+      }
+    } catch (e) {}
+  }
+
+  return resolved;
+}
+
+function executeSheetsBatchUpdateFast(ssId, batchRequests) {
+  let lastError = "";
+  if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && typeof Sheets.Spreadsheets.batchUpdate === "function") {
+    try {
+      Sheets.Spreadsheets.batchUpdate({ requests: batchRequests }, ssId);
+      return { ok: true, error: "" };
+    } catch (eAdvWrite) {
+      lastError = "Sheets Advanced Service: " + eAdvWrite.message;
+      Logger.log("executeSheetsBatchUpdateFast Advanced Service error: " + eAdvWrite.message);
+    }
+  }
+
+  try {
+    const token = getFastOAuthToken();
+    const writeRes = UrlFetchApp.fetch(`https://sheets.googleapis.com/v4/spreadsheets/${ssId}:batchUpdate`, {
+      method: "post",
+      contentType: "application/json",
+      headers: { "Authorization": "Bearer " + token },
+      payload: JSON.stringify({ requests: batchRequests }),
+      muteHttpExceptions: true
+    });
+    if (writeRes.getResponseCode() === 200) {
+      return { ok: true, error: "" };
+    }
+    lastError = `UrlFetchApp (${writeRes.getResponseCode()}): ${writeRes.getContentText()}`;
+    Logger.log("executeSheetsBatchUpdateFast " + lastError);
+  } catch (eRestWrite) {
+    lastError = eRestWrite.message;
+    Logger.log("executeSheetsBatchUpdateFast exception: " + eRestWrite.message);
+  }
+
+  return { ok: false, error: lastError };
+}
+
 /**
- * อัปเดตคอลัมน์ Products แบบอิสระด้วย Sheets REST API v4 ความเร็วสูง (ไม่ต้องปลุก SpreadsheetApp ถ้าไม่จำเป็น)
+ * อัปเดตคอลัมน์ Products แบบอิสระด้วย Sheets REST API v4 ความเร็วสูง (ยิง batchUpdate รอบเดียวเมื่อมีแคช sheetId+productsCol)
  * ไม่สร้างโฟลเดอร์ ไม่เปลี่ยนสถานะเป็นเสร็จสิ้น และไม่แก้ฟอนต์/สี/กรอบเซลล์เดิม
  */
 function updateProductsBatch(payload) {
@@ -2898,20 +3096,40 @@ function updateProductsBatch(payload) {
     throw new Error("ไม่มีรายการที่ต้องการอัปเดต Products");
   }
 
-  const grouped = {};
+  // จัดกลุ่มและกรองแถวซ้ำในแผ่นงานเดียวกัน (ยึดค่าล่าสุด) พร้อมเก็บ hint sheetId/productsCol ถ้ามี
+  const groupedByRow = {};
+  const rawNameByTrimmed = {};
+  const hintByTrimmed = {};
+
   for (let i = 0; i < tasks.length; i++) {
     const item = tasks[i];
-    const sName = (item.sheetName || "").toString().trim();
+    const rawName = (item.sheetName || "").toString();
+    const sName = rawName.trim();
     const rowNum = parseInt(item.row, 10);
     if (!sName || isNaN(rowNum) || rowNum < CONFIG.DATA_START_ROW) continue;
-    if (!grouped[sName]) grouped[sName] = [];
-    grouped[sName].push({
+    if (!groupedByRow[sName]) groupedByRow[sName] = {};
+    if (!rawNameByTrimmed[sName]) rawNameByTrimmed[sName] = rawName;
+    groupedByRow[sName][rowNum] = {
       row: rowNum,
       product: (item.product !== undefined && item.product !== null) ? item.product.toString().trim() : "",
-    });
+    };
+
+    const hintSheetId = typeof item.sheetId === "number" && isFinite(item.sheetId) && item.sheetId >= 0 ? Math.floor(item.sheetId) : null;
+    const hintProductsCol = typeof item.productsCol === "number" && isFinite(item.productsCol) && item.productsCol > 0 && item.productsCol <= 100 ? Math.floor(item.productsCol) : null;
+    if (hintSheetId !== null || hintProductsCol !== null) {
+      if (!hintByTrimmed[sName]) hintByTrimmed[sName] = {};
+      if (hintSheetId !== null) hintByTrimmed[sName].sheetId = hintSheetId;
+      if (hintProductsCol !== null) hintByTrimmed[sName].productsCol = hintProductsCol;
+    }
   }
 
-  const targetNames = Object.keys(grouped);
+  const grouped = {};
+  const targetNames = Object.keys(groupedByRow);
+  for (let i = 0; i < targetNames.length; i++) {
+    const sName = targetNames[i];
+    grouped[sName] = Object.keys(groupedByRow[sName]).map(rKey => groupedByRow[sName][rKey]);
+  }
+
   if (targetNames.length === 0) {
     return {
       success: true,
@@ -2923,62 +3141,82 @@ function updateProductsBatch(payload) {
 
   const nowVerStr = Date.now().toString();
   const verToPut = {};
+  let fastWriteAttempted = false;
 
-  // Fast Path: ดึง sheetId + หัวตารางแถว 2-3 ด้วย Sheets API v4 แล้วยิง batchUpdate รอบเดียว (~0.4s)
+  // Fast Path: ใช้ CacheService / Hint เพื่อข้าม Spreadsheets.get แล้วยิง batchUpdate รอบเดียว (ลดเวลาจาก ~44s เหลือ ~21s)
   try {
-    const fields = "sheets(properties(sheetId,title),data(rowData(values(formattedValue))))";
-    const ranges = targetNames.map(n => `'${n.replace(/'/g, "''")}'!A2:T3`);
-    let metaData = null;
+    const cacheKeys = ["SHEET_IDS_V1"];
+    const metaKeyByTrimmed = {};
+    for (let i = 0; i < targetNames.length; i++) {
+      const sName = targetNames[i];
+      const mKey = "SHEET_PROD_META_V1_" + getSafeB64Key(sName, 35);
+      metaKeyByTrimmed[sName] = mKey;
+      cacheKeys.push(mKey);
+    }
 
-    if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && typeof Sheets.Spreadsheets.get === "function") {
+    const cachedBatch = scriptCache.getAll(cacheKeys) || {};
+    let sheetIdsMap = {};
+    if (cachedBatch["SHEET_IDS_V1"]) {
       try {
-        metaData = Sheets.Spreadsheets.get(ssId, { ranges: ranges, fields: fields });
-      } catch (eAdvMeta) {}
+        sheetIdsMap = JSON.parse(cachedBatch["SHEET_IDS_V1"]) || {};
+      } catch (e) {}
     }
 
-    if (!metaData) {
-      const token = getFastOAuthToken();
-      const rangesParam = ranges.map(r => `ranges=${encodeURIComponent(r)}`).join("&");
-      const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${ssId}?${rangesParam}&fields=${encodeURI(fields)}`;
-      const res = UrlFetchApp.fetch(apiUrl, {
-        method: "get",
-        headers: { "Authorization": "Bearer " + token },
-        muteHttpExceptions: true
-      });
-      if (res.getResponseCode() === 200) {
-        metaData = JSON.parse(res.getContentText());
+    const resolvedMeta = {};
+    const missingMetaNames = [];
+    let usedCacheOrHint = false;
+
+    for (let i = 0; i < targetNames.length; i++) {
+      const sName = targetNames[i];
+      const rawMeta = cachedBatch[metaKeyByTrimmed[sName]];
+      if (rawMeta) {
+        try {
+          const parsed = JSON.parse(rawMeta);
+          if (parsed && parsed.sheetId !== undefined && parsed.sheetId !== null && parsed.productsCol > 0) {
+            resolvedMeta[sName] = parsed;
+            usedCacheOrHint = true;
+            continue;
+          }
+        } catch (e) {}
       }
-    }
 
-    if (metaData && Array.isArray(metaData.sheets) && metaData.sheets.length > 0) {
-      const sheetInfoByTrimmed = {};
-      for (let i = 0; i < metaData.sheets.length; i++) {
-        const sh = metaData.sheets[i];
-        const actualTitle = sh.properties?.title || "";
-        const sheetId = sh.properties?.sheetId;
-        if (!actualTitle || sheetId === undefined || sheetId === null) continue;
-        const rowData = sh.data?.[0]?.rowData || [];
-        const headerRows = rowData.map(r => (r.values || []).map(v => v.formattedValue || ""));
-        const colMap = detectSheetColumnMapFromRows(headerRows, 1);
-        sheetInfoByTrimmed[actualTitle.trim()] = {
-          actualTitle: actualTitle,
-          sheetId: sheetId,
-          colMap: colMap,
+      const hint = hintByTrimmed[sName];
+      const idEntry = sheetIdsMap[sName];
+      const resolvedId = (hint && hint.sheetId !== undefined) ? hint.sheetId : idEntry?.sheetId;
+      if (hint && hint.productsCol > 0 && resolvedId !== undefined && resolvedId !== null) {
+        resolvedMeta[sName] = {
+          sheetId: resolvedId,
+          actualTitle: idEntry?.title || rawNameByTrimmed[sName] || sName,
+          productsCol: hint.productsCol,
         };
+        usedCacheOrHint = true;
+        continue;
       }
 
+      missingMetaNames.push(sName);
+    }
+
+    if (missingMetaNames.length > 0) {
+      const fetchedMeta = fetchProductsMetaViaApi(ssId, missingMetaNames, sheetIdsMap, scriptCache);
+      for (const k in fetchedMeta) {
+        resolvedMeta[k] = fetchedMeta[k];
+      }
+    }
+
+    const buildBatchPayload = function(metaMap) {
       const batchRequests = [];
       const updatedTasks = [];
       const skippedSheets = [];
+      const localVerToPut = {};
 
       for (let i = 0; i < targetNames.length; i++) {
         const sName = targetNames[i];
-        const info = sheetInfoByTrimmed[sName];
-        if (!info || !info.colMap.products || info.colMap.products <= 0) {
+        const info = metaMap[sName];
+        if (!info || info.sheetId === undefined || info.sheetId === null || !info.productsCol || info.productsCol <= 0) {
           skippedSheets.push(sName);
           continue;
         }
-        const productsCol = info.colMap.products;
+        const productsCol = info.productsCol;
         const sheetUpdates = grouped[sName];
         for (let j = 0; j < sheetUpdates.length; j++) {
           const u = sheetUpdates[j];
@@ -2999,63 +3237,63 @@ function updateProductsBatch(payload) {
             }
           });
           updatedTasks.push({
-            sheetName: info.actualTitle,
+            sheetName: info.actualTitle || sName,
             row: u.row,
             product: u.product,
           });
         }
-        const b64Name = getSafeB64Key(info.actualTitle.trim(), 35);
-        verToPut["SHEET_VER_" + b64Name] = nowVerStr;
+        const b64Name = getSafeB64Key((info.actualTitle || sName).trim(), 35);
+        localVerToPut["SHEET_VER_" + b64Name] = nowVerStr;
       }
 
-      if (batchRequests.length > 0) {
-        let fastWriteOk = false;
-        if (typeof Sheets !== "undefined" && Sheets && Sheets.Spreadsheets && typeof Sheets.Spreadsheets.batchUpdate === "function") {
-          try {
-            Sheets.Spreadsheets.batchUpdate({ requests: batchRequests }, ssId);
-            fastWriteOk = true;
-          } catch (eAdvWrite) {}
+      return { batchRequests, updatedTasks, skippedSheets, localVerToPut };
+    };
+
+    let built = buildBatchPayload(resolvedMeta);
+
+    if (built.batchRequests.length > 0) {
+      fastWriteAttempted = true;
+      let writeOutcome = executeSheetsBatchUpdateFast(ssId, built.batchRequests);
+
+      // หากยิงด้วยแคช/hint แล้วพัง (เช่น sheetId เปลี่ยน) ให้ล้างแคชแล้วดึงหัวตารางสดใหม่ 1 ครั้งก่อนลองใหม่
+      if (!writeOutcome.ok && usedCacheOrHint) {
+        try {
+          const staleKeys = targetNames.map(n => metaKeyByTrimmed[n]);
+          scriptCache.removeAll(staleKeys);
+        } catch (e) {}
+        const freshMeta = fetchProductsMetaViaApi(ssId, targetNames, {}, scriptCache);
+        built = buildBatchPayload(freshMeta);
+        if (built.batchRequests.length > 0) {
+          writeOutcome = executeSheetsBatchUpdateFast(ssId, built.batchRequests);
         }
-        if (!fastWriteOk) {
-          const token = getFastOAuthToken();
-          const writeRes = UrlFetchApp.fetch(`https://sheets.googleapis.com/v4/spreadsheets/${ssId}:batchUpdate`, {
-            method: "post",
-            contentType: "application/json",
-            headers: { "Authorization": "Bearer " + token },
-            payload: JSON.stringify({ requests: batchRequests }),
-            muteHttpExceptions: true
-          });
-          if (writeRes.getResponseCode() === 200) {
-            fastWriteOk = true;
+      }
+
+      if (writeOutcome.ok && built.updatedTasks.length > 0) {
+        try {
+          if (Object.keys(built.localVerToPut).length > 0) {
+            scriptCache.putAll(built.localVerToPut, 21600);
           }
-        }
-        if (fastWriteOk) {
-          try {
-            if (Object.keys(verToPut).length > 0) {
-              scriptCache.putAll(verToPut, 21600);
-            }
-          } catch (e) {}
-          return {
-            success: true,
-            message: `บันทึกข้อมูล Products สำเร็จ ${updatedTasks.length} รายการ`,
-            updatedTasks: updatedTasks,
-            skippedSheets: skippedSheets,
-          };
-        }
-      } else {
+        } catch (e) {}
         return {
           success: true,
-          message: "ไม่พบคอลัมน์ Products ในแผ่นงานที่เลือก",
-          updatedTasks: [],
-          skippedSheets: skippedSheets,
+          message: `บันทึกข้อมูล Products สำเร็จ ${built.updatedTasks.length} รายการ`,
+          updatedTasks: built.updatedTasks,
+          skippedSheets: built.skippedSheets,
         };
       }
+    } else if (Object.keys(resolvedMeta).length > 0) {
+      return {
+        success: false,
+        message: "ไม่พบคอลัมน์ Products ในแผ่นงานที่เลือก" + (built.skippedSheets.length > 0 ? ": " + built.skippedSheets.join(", ") : ""),
+        updatedTasks: [],
+        skippedSheets: built.skippedSheets,
+      };
     }
   } catch (eFast) {
     Logger.log("updateProductsBatch fast REST fallback: " + eFast.message);
   }
 
-  // Fallback: ใช้ SpreadsheetApp ตามปกติ
+  // Fallback: ใช้ SpreadsheetApp ตามปกติ (หลีกเลี่ยงการยิง REST ซ้ำอีกถ้า Fast Path ลองยิง batchUpdate แล้วไม่ผ่าน)
   const ss = getFastActiveSpreadsheet();
   const updatedTasks = [];
   const skippedSheets = [];
@@ -3086,9 +3324,17 @@ function updateProductsBatch(payload) {
     const sheetUpdates = grouped[sName];
     if (sheetUpdates.length === 0) continue;
 
-    const writeRes = writeProductsBatchToSheet(ssId, sheet, sheetUpdates, colMap);
-    if (!writeRes.success) {
-      throw new Error(writeRes.error || `ไม่สามารถบันทึก Products ลงแผ่นงาน ${sName} ได้`);
+    if (fastWriteAttempted) {
+      for (let i = 0; i < sheetUpdates.length; i++) {
+        const u = sheetUpdates[i];
+        const text = (u.product !== undefined && u.product !== null) ? u.product.toString().trim() : "";
+        sheet.getRange(u.row, colMap.products).setValue(text);
+      }
+    } else {
+      const writeRes = writeProductsBatchToSheet(ssId, sheet, sheetUpdates, colMap);
+      if (!writeRes.success) {
+        throw new Error(writeRes.error || `ไม่สามารถบันทึก Products ลงแผ่นงาน ${sName} ได้`);
+      }
     }
 
     for (let i = 0; i < sheetUpdates.length; i++) {
@@ -3101,6 +3347,17 @@ function updateProductsBatch(payload) {
 
     const b64Name = getSafeB64Key(sheet.getName().trim(), 35);
     verToPut["SHEET_VER_" + b64Name] = nowVerStr;
+    try {
+      scriptCache.put(
+        "SHEET_PROD_META_V1_" + b64Name,
+        JSON.stringify({
+          sheetId: sheet.getSheetId(),
+          actualTitle: sheet.getName(),
+          productsCol: colMap.products,
+        }),
+        21600
+      );
+    } catch (e) {}
   }
 
   try {
@@ -3108,6 +3365,15 @@ function updateProductsBatch(payload) {
       scriptCache.putAll(verToPut, 21600);
     }
   } catch (e) {}
+
+  if (updatedTasks.length === 0 && skippedSheets.length > 0) {
+    return {
+      success: false,
+      message: "ไม่พบคอลัมน์ Products หรือแผ่นงานที่เลือก: " + skippedSheets.join(", "),
+      updatedTasks: [],
+      skippedSheets: skippedSheets,
+    };
+  }
 
   return {
     success: true,
@@ -3236,9 +3502,20 @@ function createFoldersAndSyncBatch(payload) {
   let lastBatchResult = null;
   const verToPut = {};
   const nowVerStr = Date.now().toString();
+  let allSheetsCache = null;
 
   for (const sName in grouped) {
-    const sheet = ss.getSheetByName(sName);
+    let sheet = ss.getSheetByName(sName);
+    if (!sheet) {
+      if (!allSheetsCache) allSheetsCache = ss.getSheets();
+      const targetTrimmed = sName.trim();
+      for (let k = 0; k < allSheetsCache.length; k++) {
+        if (allSheetsCache[k].getName().trim() === targetTrimmed) {
+          sheet = allSheetsCache[k];
+          break;
+        }
+      }
+    }
     if (!sheet) continue;
 
     const colMap = getSheetColumnMap(sheet);
